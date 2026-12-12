@@ -1,0 +1,23 @@
+// ==UserScript==
+// @name         WMEgypt Map Build
+// @namespace    WMEgypt.Map.Build
+// @version      3.16.1
+// @description  Draws the roads that OpenStreetMap has and WME is missing: mark an area, check the count, draw. Nothing is saved automatically.
+// @author       WMEgypt Map Build
+// @match        https://www.waze.com/*/editor*
+// @match        https://www.waze.com/editor*
+// @match        https://waze.com/*/editor*
+// @match        https://waze.com/editor*
+// @updateURL    https://gist.githubusercontent.com/1boosh/75a9c8d1a75f742ed988e69adb13976b/raw/wmegypt-map-build.user.js
+// @downloadURL  https://gist.githubusercontent.com/1boosh/75a9c8d1a75f742ed988e69adb13976b/raw/wmegypt-map-build.user.js
+// @grant        GM_xmlhttpRequest
+// @grant        GM_info
+// @grant        unsafeWindow
+// @connect      overpass.nextgis.com
+// @connect      api.openstreetmap.org
+// @connect      overpass.private.coffee
+// @connect      maps.mail.ru
+// @connect      overpass.osm.ch
+// @connect      overpass-api.de
+// @run-at       document-idle
+// ==/UserScript==
