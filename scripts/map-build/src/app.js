@@ -1793,11 +1793,25 @@ out geom qt;`;
             await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, { once: true }));
         }
 
+        // What it does: resolves WME from the userscript host window and remembers userscript readiness.
+        // Why it exists: unsafeWindow and window expose readiness and SDK APIs in different startup scopes.
+        // What problem it solves: avoids relying on a missing window.W value and supports both injection environments.
         const w = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
-        for (let i = 0; i < 120 && !w.SDK_INITIALIZED; i++) await sleep(500);
-        if (!w.SDK_INITIALIZED) throw new Error('WME SDK is not available on this page.');
+        const W = w?.W || (typeof window !== 'undefined' ? window.W : undefined);
+        const userscriptReady = W?.userscripts?.state?.isReady === true;
 
-        await w.SDK_INITIALIZED;
+        // What it does: waits for both the userscript bootstrap API and SDK initialization.
+        // Why it exists: WME can expose SDK_INITIALIZED late or inject this userscript after it has settled.
+        // What problem it solves: a hard SDK_INITIALIZED check otherwise leaves the panel permanently uninitialized.
+        for (let i = 0; i < 120; i++) {
+            const currentlyReady = (w?.W || W)?.userscripts?.state?.isReady === true;
+            const sdkInitialized = !!w.SDK_INITIALIZED;
+            if (typeof w.getWmeSdk === 'function' && (currentlyReady || userscriptReady || sdkInitialized)) break;
+            await sleep(500);
+        }
+        if (typeof w.getWmeSdk !== 'function') throw new Error('getWmeSdk() was not found.');
+        if (w.SDK_INITIALIZED) await w.SDK_INITIALIZED;
+
         if (typeof w.getWmeSdk !== 'function') throw new Error('getWmeSdk() was not found.');
 
         sdk = w.getWmeSdk({
@@ -1806,10 +1820,11 @@ out geom qt;`;
             mode: 'async'
         });
 
-        // Wait for 'wme-ready' (fired once after wme-initialized, wme-logged-in,
-        // and wme-map-initial-data-loaded). Race against a readiness check in
-        // case the script was injected after 'wme-ready' had already fired.
-        if (typeof sdk.Events?.once === 'function') {
+        // What it does: skips waiting for wme-ready when userscript readiness is already true.
+        // Why it exists: document-idle injection can occur after wme-ready has already fired.
+        // What problem it solves: prevents initialization from waiting forever for a one-shot event that is lost.
+        const wmeNowReady = (w?.W || W)?.userscripts?.state?.isReady === true;
+        if (!wmeNowReady && typeof sdk.Events?.once === 'function') {
             await Promise.race([
                 sdk.Events.once({ eventName: 'wme-ready' }),
                 (async () => {
@@ -8652,4 +8667,8 @@ out geom qt;`;
         render();
     }
 
+    // What it does: invokes the complete inner application bootstrap for this entry call.
+    // Why it exists: the refactored export previously defined init but did not execute the inner init.
+    // What problem it solves: ensures UI creation and SDK startup run from src/main.js.
+    init();
 }

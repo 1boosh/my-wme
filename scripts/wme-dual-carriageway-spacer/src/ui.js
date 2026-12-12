@@ -105,7 +105,11 @@ export function onApplyClick() {
 // Why it exists: It is the only module that owns unsafeWindow.W UI registration.
 // What problem it solves: Keeps UI layout separate from WME geometry and action logic.
 export async function initUi() {
-  const W = unsafeWindow.W;
+  // What it does: resolves WME through unsafeWindow first and window as a fallback.
+  // Why it exists: Tampermonkey grants can expose W on unsafeWindow or window depending on startup scope.
+  // What problem it solves: prevents UI registration from failing due to an unavailable unsafeWindow.W.
+  const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const W = page?.W || (typeof window !== 'undefined' ? window.W : undefined);
   let tab;
   try {
     tab = W.userscripts.registerSidebarTab(SCRIPT_ID);

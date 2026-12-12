@@ -16,3 +16,19 @@ Document every code block and every modification (both in inline comments and ex
 - **1-2 blocks modified in a section:** Output each modified **block in full** (with clear start/end boundaries).
 - **More than 2 blocks modified in the same section:** Output the **entire section in full**.
 - **Never output isolated snippets or standalone functions** without their full enclosing block/section context.
+
+## 4. Userscript Entry and WME Readiness Integrity
+- Keep an immediate, script-specific startup log in every userscript `src/main.js` entry point:
+  - For example, use `[Script Name] Bundle loaded` so the console identifies which bundle executed.
+  - This startup log must run before UI or SDK initialization calls.
+- Do not leave an exported/refactored `init()` function uncalled. `src/main.js` must explicitly import and invoke the entry function.
+- Resolve WME through both supported scopes:
+  - `const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;`
+  - `const W = page?.W || (typeof window !== 'undefined' ? window.W : undefined);`
+- WME readiness bootstrap must treat both of these as valid startup states:
+  - `W?.userscripts?.state?.isReady === true`
+  - the existing SDK readiness state or initialization promise
+- Never wait indefinitely for `wme-ready` when userscript readiness is already `true`, because document-idle or late injection can occur after that event has already fired.
+- Keep the startup guard and duplicate-bootstrap protection intact; UI registration and readiness handlers must not run twice.
+- Preserve existing WME action history and save-integrity rules in every later change.
+- After source entry/readiness changes, run `node build.mjs` and verify that `dist/` contains the startup log and explicit entry invocation.

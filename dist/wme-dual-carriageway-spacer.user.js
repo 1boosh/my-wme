@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Dual Carriageway Spacer
 // @namespace    wme.dual.carriageway.spacer
-// @version      1.13.02
+// @version      1.13.03
 // @description  Sidebar tool: pushes the two carriageways of a dual road apart (or together) until the gap between them is exactly N metres (default 16), moving every connected road along with them.
 // @author       Boosh
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -61,6 +61,8 @@
       MAX_TARGET_M = 100;
       state = {
         sdk: null,
+        bootstrapped: false,
+        bootstrapping: false,
         settings: { ...DEFAULTS },
         ui: null,
         selectionTimer: null,
@@ -619,7 +621,8 @@
     log(result.message);
   }
   async function initUi() {
-    const W = unsafeWindow.W;
+    const page = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+    const W = page?.W || (typeof window !== "undefined" ? window.W : void 0);
     let tab;
     try {
       tab = W.userscripts.registerSidebarTab(SCRIPT_ID);
@@ -697,30 +700,53 @@
 
   // scripts/wme-dual-carriageway-spacer/src/bootstrap.js
   async function bootstrap() {
+    if (state.bootstrapped || state.bootstrapping) return;
+    state.bootstrapping = true;
     try {
-      const wmeSdk = unsafeWindow.getWmeSdk({ scriptId: SCRIPT_ID, scriptName: SCRIPT_NAME });
+      const page = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+      const W = page?.W || (typeof window !== "undefined" ? window.W : void 0);
+      const userscriptReady = W?.userscripts?.state?.isReady === true;
+      if (typeof page.getWmeSdk !== "function") throw new Error("getWmeSdk() was not found.");
+      const wmeSdk = page.getWmeSdk({
+        scriptId: SCRIPT_ID,
+        scriptName: SCRIPT_NAME,
+        mode: "async"
+      });
       try {
-        const plus = await initWmeSdkPlus(wmeSdk, { hooks: ["Editing.Transactions"] });
+        const plus = typeof initWmeSdkPlus === "function" ? await initWmeSdkPlus(wmeSdk, { hooks: ["Editing.Transactions"] }) : null;
         if (plus) state.sdk = plus;
       } catch (err) {
         log("wme-sdk-plus unavailable - edits will be separate undo steps", err);
       }
       if (!state.sdk) state.sdk = wmeSdk;
-      if (!stateFlag("isReady")) await state.sdk.Events.once({ eventName: "wme-ready" });
+      if (!userscriptReady && !stateFlag("isReady")) {
+        await state.sdk.Events.once({ eventName: "wme-ready" });
+      }
       loadSettings();
       await initUi();
+      state.bootstrapped = true;
     } catch (err) {
       console.error(`${SCRIPT_NAME}: bootstrap failed`, err);
+    } finally {
+      state.bootstrapping = false;
     }
   }
   function waitForSdk() {
-    if (!unsafeWindow.SDK_INITIALIZED) {
-      setTimeout(waitForSdk, 500);
+    const page = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+    const W = page?.W || (typeof window !== "undefined" ? window.W : void 0);
+    const ready = W?.userscripts?.state?.isReady === true || stateFlag("isReady");
+    if (typeof page.getWmeSdk === "function" && (ready || page.SDK_INITIALIZED)) {
+      if (page.SDK_INITIALIZED) {
+        page.SDK_INITIALIZED.then(bootstrap).catch((err) => {
+          console.error(`${SCRIPT_NAME}: SDK initialization failed`, err);
+        });
+      } else {
+        bootstrap();
+      }
       return;
     }
-    unsafeWindow.SDK_INITIALIZED.then(bootstrap).catch((err) => {
-      console.error(`${SCRIPT_NAME}: SDK initialization failed`, err);
-    });
+    page.addEventListener?.("wme-ready", () => bootstrap(), { once: true });
+    setTimeout(waitForSdk, 500);
   }
   var init_bootstrap = __esm({
     "scripts/wme-dual-carriageway-spacer/src/bootstrap.js"() {
@@ -734,6 +760,7 @@
   var require_main = __commonJS({
     "scripts/wme-dual-carriageway-spacer/src/main.js"() {
       init_bootstrap();
+      console.log("[WME Dual Carriageway Spacer] Bundle loaded");
       waitForSdk();
     }
   });

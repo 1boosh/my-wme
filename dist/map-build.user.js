@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WMEgypt Map Build
 // @namespace    WMEgypt.Map.Build
-// @version      3.16.1
+// @version      3.16.2
 // @description  Draws the roads that OpenStreetMap has and WME is missing: mark an area, check the count, draw. Nothing is saved automatically.
 // @author       WMEgypt Map Build
 // @match        https://www.waze.com/*/editor*
@@ -1055,16 +1055,24 @@ out geom qt;`;
         await new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
       }
       const w = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
-      for (let i = 0; i < 120 && !w.SDK_INITIALIZED; i++) await sleep(500);
-      if (!w.SDK_INITIALIZED) throw new Error("WME SDK is not available on this page.");
-      await w.SDK_INITIALIZED;
+      const W = w?.W || (typeof window !== "undefined" ? window.W : void 0);
+      const userscriptReady = W?.userscripts?.state?.isReady === true;
+      for (let i = 0; i < 120; i++) {
+        const currentlyReady = (w?.W || W)?.userscripts?.state?.isReady === true;
+        const sdkInitialized = !!w.SDK_INITIALIZED;
+        if (typeof w.getWmeSdk === "function" && (currentlyReady || userscriptReady || sdkInitialized)) break;
+        await sleep(500);
+      }
+      if (typeof w.getWmeSdk !== "function") throw new Error("getWmeSdk() was not found.");
+      if (w.SDK_INITIALIZED) await w.SDK_INITIALIZED;
       if (typeof w.getWmeSdk !== "function") throw new Error("getWmeSdk() was not found.");
       sdk = w.getWmeSdk({
         scriptId: SCRIPT_ID,
         scriptName: SCRIPT_NAME,
         mode: "async"
       });
-      if (typeof sdk.Events?.once === "function") {
+      const wmeNowReady = (w?.W || W)?.userscripts?.state?.isReady === true;
+      if (!wmeNowReady && typeof sdk.Events?.once === "function") {
         await Promise.race([
           sdk.Events.once({ eventName: "wme-ready" }),
           (async () => {
@@ -5934,6 +5942,7 @@ out geom qt;`;
       }
       render();
     }
+    init2();
   }
   var init_app = __esm({
     "scripts/map-build/src/app.js"() {
@@ -5944,6 +5953,7 @@ out geom qt;`;
   var require_main = __commonJS({
     "scripts/map-build/src/main.js"() {
       init_app();
+      console.log("[WMEgypt Map Build] Bundle loaded");
       init();
     }
   });

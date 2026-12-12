@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Dual Carriageway Spacer
 // @namespace    wme.dual.carriageway.spacer
-// @version      1.13.02
+// @version      1.13.03
 // @description  Sidebar tool: pushes the two carriageways of a dual road apart (or together) until the gap between them is exactly N metres (default 16), moving every connected road along with them.
 // @author       Boosh
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/

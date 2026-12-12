@@ -20,6 +20,8 @@ export const MAX_TARGET_M = 100;
 
 export const state = {
   sdk: null,
+  bootstrapped: false,
+  bootstrapping: false,
   settings: { ...DEFAULTS },
   ui: null,
   selectionTimer: null,
