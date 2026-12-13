@@ -178,5 +178,6 @@ export async function initUi() {
       state.selectionTimer = setTimeout(refreshStatus, 150);
     },
   });
+
   refreshStatus();
 }

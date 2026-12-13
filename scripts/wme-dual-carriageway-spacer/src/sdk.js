@@ -95,6 +95,92 @@ export function canEditNode(nodeId) {
   }
 }
 
+// What it does: Reads every loaded permanent hazard and normalizes both SDK and legacy model objects.
+// Why it exists: Moving a road without moving an attached camera or school zone leaves WME validation
+// code 859 unable to associate the hazard with its segment.
+// What problem it solves: makes hazard data available for the same atomic edit transaction.
+export function getPermanentHazards() {
+  const hazards = [];
+  const api = state.sdk?.DataModel?.PermanentHazards;
+  try {
+    if (typeof api?.getAll === 'function') {
+      const all = api.getAll();
+      if (Array.isArray(all)) hazards.push(...all);
+    } else if (typeof api?.getAllCameras === 'function') {
+      const cameras = api.getAllCameras();
+      if (Array.isArray(cameras)) hazards.push(...cameras.map((h) => ({ ...h, hazardType: h.hazardType || 'camera' })));
+    }
+  } catch (err) {
+    log('could not read permanent hazards', err);
+  }
+  try {
+    if (typeof api?.getAllCameras === 'function') {
+      const cameras = api.getAllCameras();
+      if (Array.isArray(cameras)) {
+        for (const camera of cameras) {
+          if (!hazards.some((h) => (h.id ?? h.cameraId) === (camera.id ?? camera.cameraId))) {
+            hazards.push({ ...camera, hazardType: 'camera' });
+          }
+        }
+      }
+    }
+  } catch (err) {
+    log('could not read permanent hazard cameras', err);
+  }
+  try {
+    const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    const legacy = page?.W?.model?.permanentHazards?.getObjectArray;
+    if (typeof legacy === 'function') {
+      const objects = page.W.model.permanentHazards.getObjectArray();
+      for (const object of objects || []) {
+        const id = typeof object.getID === 'function' ? object.getID() : object.id;
+        let existing = hazards.find((h) =>
+          (h.id ?? h.hazardId ?? h.cameraId ?? h.schoolZoneId) === id
+        );
+        if (!existing) {
+          let geometry = object.geometry;
+          if (!geometry && typeof object.getGeometry === 'function') {
+            try {
+              geometry = object.getGeometry();
+            } catch (err) {}
+          }
+          if (!geometry && typeof object.getAttribute === 'function') {
+            for (const name of ['geometry', 'location', 'lonlat', 'lonLat', 'coordinates']) {
+              try {
+                const value = object.getAttribute(name);
+                if (value) {
+                  geometry = value;
+                  break;
+                }
+              } catch (err) {}
+            }
+          }
+          if (geometry?.toArray) {
+            geometry = { type: 'Point', coordinates: geometry.toArray() };
+          }
+          existing = {
+            id,
+            hazardId: id,
+            geometry,
+            attributes: object.attributes,
+            hazardType: object.attributes?.type || object.type,
+            _legacyObject: object,
+          };
+          hazards.push(existing);
+        } else {
+          existing._legacyObject = object;
+          if (!existing.geometry) existing.geometry = object.geometry;
+          existing.attributes = existing.attributes || object.attributes;
+          existing.hazardType = existing.hazardType || object.attributes?.type || object.type;
+        }
+      }
+    }
+  } catch (err) {
+    log('could not read legacy permanent hazards', err);
+  }
+  return hazards;
+}
+
 // What it does: Identifies segments belonging to a roundabout junction.
 // Why it exists: WME roundabout nodes must remain fixed while their adjacent roads shift.
 // What problem it solves: Avoids pulling road ends away from roundabout geometry.

@@ -30,8 +30,7 @@ export async function bootstrap() {
 
     const wmeSdk = page.getWmeSdk({
       scriptId: SCRIPT_ID,
-      scriptName: SCRIPT_NAME,
-      mode: 'async'
+      scriptName: SCRIPT_NAME
     });
 
     try {

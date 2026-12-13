@@ -17,6 +17,7 @@ import {
   editingFlag,
   findRoundaboutNodes,
   getSegment,
+  getPermanentHazards,
   hasGeometryPermission,
   unsavedCount,
 } from './sdk.js';
@@ -96,6 +97,254 @@ export function planShift(ids, target, widenOnly, mode = 'both') {
 
 function fail(message) {
   return { ok: false, message };
+}
+
+// What it does: projects the old and final geometry of an affected segment and translates
+// permanent hazards by the corresponding road displacement.
+// Why it exists: permanent hazards are separate WME entities tied to nearby segment geometry.
+// What problem it solves: prevents code 859 by keeping every camera and school zone on its
+// newly moved segment before the atomic edit is dispatched.
+function closestPointOnSegment(point, coords) {
+  let best = null;
+  let bestD2 = Infinity;
+  let bestDistance = 0;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const ax = coords[i][0];
+    const ay = coords[i][1];
+    const bx = coords[i + 1][0];
+    const by = coords[i + 1][1];
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 > 0 ? Math.max(0, Math.min(1, ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2)) : 0;
+    const x = ax + t * dx;
+    const y = ay + t * dy;
+    const d2 = (point[0] - x) * (point[0] - x) + (point[1] - y) * (point[1] - y);
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      best = [x, y];
+      bestDistance = i + t;
+    }
+  }
+  return { point: best, distance: bestDistance, d2: bestD2 };
+}
+
+// What it does: finds a polyline position by cumulative longitudinal fraction and preserves the
+// hazard's perpendicular/lateral offset from the road centerline.
+// Why it exists: using only a nearest-point delta can return zero movement or snap the hazard
+// to the wrong endpoint on curved and displaced carriageways.
+// What problem it solves: makes the moved hazard follow the exact relative position on the new segment.
+function fractionPointOnPolyline(point, coords) {
+  let best = null;
+  let bestD2 = Infinity;
+  let bestPoint = null;
+  let bestT = 0;
+  let bestCumBefore = 0;
+  let bestCum = 0;
+  const lengths = [0];
+  for (let i = 1; i < coords.length; i++) {
+    lengths[i] = lengths[i - 1] + Math.hypot(coords[i][0] - coords[i - 1][0], coords[i][1] - coords[i - 1][1]);
+  }
+  for (let i = 0; i < coords.length - 1; i++) {
+    const ax = coords[i][0];
+    const ay = coords[i][1];
+    const bx = coords[i + 1][0];
+    const by = coords[i + 1][1];
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 > 0 ? Math.max(0, Math.min(1, ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2)) : 0;
+    const x = ax + t * dx;
+    const y = ay + t * dy;
+    const d2 = (point[0] - x) * (point[0] - x) + (point[1] - y) * (point[1] - y);
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      bestPoint = [x, y];
+      bestT = t;
+      bestCumBefore = lengths[i];
+      bestCum = lengths[i] + t * Math.hypot(dx, dy);
+      best = i;
+    }
+  }
+  const total = lengths[lengths.length - 1];
+  return {
+    point: bestPoint,
+    d2: bestD2,
+    fraction: total > 0 ? bestCum / total : 0,
+    segmentIndex: best,
+    segmentT: bestT,
+  };
+}
+
+function pointAtPolylineFraction(coords, fraction) {
+  if (!coords.length) return null;
+  if (coords.length === 1) return coords[0].slice();
+  const lengths = [0];
+  for (let i = 1; i < coords.length; i++) {
+    lengths[i] = lengths[i - 1] + Math.hypot(coords[i][0] - coords[i - 1][0], coords[i][1] - coords[i - 1][1]);
+  }
+  const target = Math.max(0, Math.min(1, fraction)) * lengths[lengths.length - 1];
+  for (let i = 1; i < coords.length; i++) {
+    if (target <= lengths[i]) {
+      const length = lengths[i] - lengths[i - 1];
+      const t = length > 0 ? (target - lengths[i - 1]) / length : 0;
+      return [
+        coords[i - 1][0] + (coords[i][0] - coords[i - 1][0]) * t,
+        coords[i - 1][1] + (coords[i][1] - coords[i - 1][1]) * t,
+      ];
+    }
+  }
+  return coords[coords.length - 1].slice();
+}
+
+function getHazardPoint(hazard) {
+  const legacy = hazard._legacyObject;
+  let geometry = hazard.geometry || hazard.attributes?.geometry;
+  if (!geometry && legacy) {
+    if (typeof legacy.getGeometry === 'function') {
+      try {
+        geometry = legacy.getGeometry();
+      } catch (err) {}
+    }
+    if (!geometry && typeof legacy.getAttribute === 'function') {
+      for (const name of ['geometry', 'location', 'lonlat', 'lonLat', 'coordinates']) {
+        try {
+          const value = legacy.getAttribute(name);
+          if (value) {
+            geometry = value;
+            break;
+          }
+        } catch (err) {}
+      }
+    }
+  }
+  if (typeof geometry?.getCoordinates === 'function') {
+    const coordinates = geometry.getCoordinates();
+    if (Array.isArray(coordinates) && typeof coordinates[0] === 'number') return coordinates.slice();
+    if (Array.isArray(coordinates?.[0]) && typeof coordinates[0][0] === 'number') return coordinates[0].slice();
+  }
+  if (typeof geometry?.getX === 'function' && typeof geometry?.getY === 'function') {
+    return [geometry.getX(), geometry.getY()];
+  }
+  if (geometry?.type === 'Point') return geometry.coordinates?.slice();
+  if (geometry?.type === 'LineString') return geometry.coordinates?.[0]?.slice();
+  if (geometry?.type === 'Polygon') return geometry.coordinates?.[0]?.[0]?.slice();
+  if (geometry?.type === 'MultiPolygon') return geometry.coordinates?.[0]?.[0]?.[0]?.slice();
+  if (geometry?.toArray) return geometry.toArray();
+  if (Array.isArray(geometry) && typeof geometry[0] === 'number') return geometry.slice();
+  if (Array.isArray(hazard.coordinates)) return hazard.coordinates.slice();
+  if (Array.isArray(hazard.location)) return hazard.location.slice();
+  if (hazard.lon != null && hazard.lat != null) return [hazard.lon, hazard.lat];
+  if (hazard.longitude != null && hazard.latitude != null) return [hazard.longitude, hazard.latitude];
+  return null;
+}
+
+function translateGeometry(geometry, delta) {
+  if (!geometry) return null;
+  const translate = (coords) => {
+    if (typeof coords[0] === 'number') return [coords[0] + delta[0], coords[1] + delta[1]];
+    return coords.map(translate);
+  };
+  return { ...geometry, coordinates: translate(geometry.coordinates) };
+}
+
+// What it does: converts OpenLayers/WME geometry objects into GeoJSON used by SDK hazard updates.
+// Why it exists: legacy permanent hazard models do not store geometry as a plain GeoJSON object.
+// What problem it solves: every hazard subtype can be translated and dispatched without shape loss.
+function toGeoJsonGeometry(geometry) {
+  if (!geometry) return null;
+  if (geometry.type && Array.isArray(geometry.coordinates)) return geometry;
+  if (typeof geometry.getCoordinates === 'function') {
+    const coordinates = geometry.getCoordinates();
+    if (typeof geometry.getType === 'function') {
+      const type = geometry.getType();
+      const types = { Point: 'Point', LineString: 'LineString', Polygon: 'Polygon', MultiPolygon: 'MultiPolygon', MultiLineString: 'MultiLineString' };
+      if (types[type]) return { type: types[type], coordinates };
+    }
+  }
+  if (typeof geometry.getX === 'function' && typeof geometry.getY === 'function') {
+    return { type: 'Point', coordinates: [geometry.getX(), geometry.getY()] };
+  }
+  if (geometry.toArray) return { type: 'Point', coordinates: geometry.toArray() };
+  return null;
+}
+
+// What it does: moves a permanent hazard through every supported SDK or legacy WME interface.
+// Why it exists: WME SDK builds expose different permanent-hazard mutation methods by subtype.
+// What problem it solves: supports all permanent hazard types without blocking on one missing method.
+function movePermanentHazard(move, hazardApi) {
+  if (typeof hazardApi?.updatePermanentHazard === 'function') {
+    return hazardApi.updatePermanentHazard({ hazardId: move.id, geometry: move.geometry });
+  }
+  if (typeof hazardApi?.updateHazard === 'function') {
+    return hazardApi.updateHazard({ hazardId: move.id, geometry: move.geometry });
+  }
+  if (move.isSchoolZone && typeof hazardApi?.updateSchoolZone === 'function') {
+    return hazardApi.updateSchoolZone({ schoolZoneId: move.id, geometry: move.geometry });
+  }
+  if (!move.isSchoolZone && typeof hazardApi?.updateCamera === 'function') {
+    return hazardApi.updateCamera({ cameraId: move.id, geometry: move.geometry });
+  }
+
+  const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+  const Waze = page?.Waze || (typeof window !== 'undefined' ? window.Waze : undefined);
+  const legacy = move.hazard._legacyObject;
+  if (legacy) {
+    const requireWaze = typeof page.require === 'function'
+      ? page.require
+      : typeof page.W?.require === 'function'
+        ? page.W.require
+        : null;
+    if (requireWaze) {
+      try {
+        const UpdateObject = requireWaze.call(page, 'Waze/Action/UpdateObject');
+        if (typeof UpdateObject === 'function') {
+          const action = new UpdateObject(legacy, {
+            geoJSONGeometry: move.geometry,
+          });
+          page.W.model.actionManager.add(action);
+          return;
+        }
+      } catch (err) {
+        log('generic permanent hazard UpdateObject failed', err);
+      }
+    }
+    const actionNamespaces = [Waze?.Action, page?.W?.Action, page?.Waze?.Action].filter(Boolean);
+    for (const namespace of actionNamespaces) {
+      const names = Object.keys(namespace).filter((name) =>
+        /(?:Update|Set).*(?:Feature|Object|Hazard|Geometry)/i.test(name)
+      );
+      names.unshift('UpdateFeatureGeometry', 'UpdateObjectGeometry', 'UpdateObject', 'UpdatePermanentHazard');
+      for (const name of [...new Set(names)]) {
+        const C = namespace[name];
+        if (typeof C !== 'function') continue;
+        const signatures = [
+          () => new C(legacy, move.geometry),
+          () => new C(legacy, { geometry: move.geometry }),
+          () => new C(move.id, move.geometry),
+        ];
+        for (const createAction of signatures) {
+          try {
+            const action = createAction();
+            page.W.model.actionManager.add(action);
+            return;
+          } catch (err) {
+            log(`legacy permanent hazard action ${name} failed`, err);
+          }
+        }
+      }
+    }
+  }
+
+  if (legacy) {
+    if (typeof legacy.setAttribute === 'function') {
+      legacy.setAttribute('geometry', move.geometry);
+      return;
+    }
+    legacy.geometry = move.geometry;
+    return;
+  }
+  throw new Error(`Permanent hazard ${move.id} has no SDK or legacy mutation interface.`);
 }
 
 // What it does: Performs all precondition checks, prepares node/segment/crossover geometry,
@@ -202,6 +451,69 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
     geoms.set(sid, coords);
   }
 
+  // What it does: translates permanent hazards that were attached to segments changed by this edit.
+  // Why it exists: WME save validation rejects a permanent hazard whose location is no longer
+  // close enough to the segment it belongs to (error 859).
+  // What problem it solves: moves cameras and school zones in the same doActions transaction,
+  // avoiding the need for a second manual hazard edit and keeping the undo atomic.
+  const hazardMoves = [];
+  const hazardApi = state.sdk?.DataModel?.PermanentHazards;
+  for (const hazard of getPermanentHazards()) {
+    const oldPoint = getHazardPoint(hazard);
+    if (!oldPoint) continue;
+    const oldXY = plan.proj.toXY(oldPoint);
+    let nearest = null;
+    for (const [sid, finalCoords] of geoms) {
+      const originalSegment = getSegment(sid);
+      if (!originalSegment?.geometry?.coordinates) continue;
+      const oldCoords = originalSegment.geometry.coordinates.map((c) => [c[0], c[1]]);
+      const oldXYCoords = oldCoords.map(plan.proj.toXY);
+      const oldProjection = fractionPointOnPolyline(oldXY, oldXYCoords);
+      if (!nearest || oldProjection.d2 < nearest.oldProjection.d2) {
+        nearest = { sid, oldCoords, finalCoords, oldProjection };
+      }
+    }
+    if (!nearest) continue;
+    const distanceM = Math.sqrt(nearest.oldProjection.d2);
+    if (distanceM > 75) continue;
+
+    const finalXY = nearest.finalCoords.map(plan.proj.toXY);
+    const finalOnRoad = pointAtPolylineFraction(finalXY, nearest.oldProjection.fraction);
+    const lateralOffset = [
+      oldXY[0] - nearest.oldProjection.point[0],
+      oldXY[1] - nearest.oldProjection.point[1],
+    ];
+    const movedXY = [
+      finalOnRoad[0] + lateralOffset[0],
+      finalOnRoad[1] + lateralOffset[1],
+    ];
+    const delta = [
+      movedXY[0] - oldXY[0],
+      movedXY[1] - oldXY[1],
+    ];
+    if (Math.hypot(delta[0], delta[1]) < 0.01) continue;
+
+    let legacyGeometry = hazard.geometry || hazard.attributes?.geometry || hazard._legacyObject?.geometry;
+    if (!legacyGeometry && typeof hazard._legacyObject?.getGeometry === 'function') {
+      try {
+        legacyGeometry = hazard._legacyObject.getGeometry();
+      } catch (err) {}
+    }
+    const oldGeometry = toGeoJsonGeometry(legacyGeometry);
+    const oldAnchor = plan.proj.toLL(oldXY);
+    const movedAnchor = plan.proj.toLL([oldXY[0] + delta[0], oldXY[1] + delta[1]]);
+    const deltaLL = [movedAnchor[0] - oldAnchor[0], movedAnchor[1] - oldAnchor[1]];
+    const translated = oldGeometry
+      ? translateGeometry(oldGeometry, deltaLL)
+      : { type: 'Point', coordinates: movedAnchor };
+
+    const rawType = String(hazard.hazardType || hazard.type || hazard.attributes?.type || '').toLowerCase();
+    const isSchoolZone = rawType.includes('school') || oldGeometry?.type === 'Polygon' || oldGeometry?.type === 'MultiPolygon';
+    const id = hazard.id ?? hazard.hazardId ?? hazard.cameraId ?? hazard.schoolZoneId;
+    if (id == null) continue;
+    hazardMoves.push({ hazard, id, geometry: translated, isSchoolZone });
+  }
+
   const description = `Set carriageway gap to ${target} m`;
   const run =
     typeof state.sdk.Editing.doActions === 'function'
@@ -219,6 +531,12 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
           segmentId,
           geometry: { type: 'LineString', coordinates },
         });
+      }
+      // What it does: moves attached permanent hazards after all road geometry has changed.
+      // Why it exists: hazard locations are validated against segment geometry during save.
+      // What problem it solves: prevents HTTP 406 code 859 without manual hazard repositioning.
+      for (const move of hazardMoves) {
+        movePermanentHazard(move, hazardApi);
       }
     });
   } catch (err) {
