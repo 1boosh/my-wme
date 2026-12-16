@@ -184,16 +184,35 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
         normal = [-normal[0], -normal[1]];
       }
       const isLeft = chainIndex < 2;
-      const targetDistance = isLeft
-        ? (chainIndex === 0 ? sideTarget : target / 2)
-        : (chainIndex === 3 ? sideTarget : target / 2);
+      const innerDistance = target / 2;
+      const targetDistance = chainIndex === 0 || chainIndex === 3
+        ? innerDistance + sideTarget
+        : innerDistance;
       const desiredSigned = (isLeft ? -1 : 1) * targetDistance;
       let finalSigned = desiredSigned;
       if (widenOnly) {
         const currentSigned = (point[0] - projected.point[0]) * normal[0]
           + (point[1] - projected.point[1]) * normal[1];
         const currentMagnitude = Math.abs(currentSigned);
-        finalSigned = (isLeft ? -1 : 1) * Math.max(targetDistance, currentMagnitude);
+        if (chainIndex === 1 || chainIndex === 2) {
+          finalSigned = (isLeft ? -1 : 1) * Math.max(innerDistance, currentMagnitude);
+        } else {
+          const innerLine = chainIndex === 0 ? xy[1] : xy[2];
+          const innerPoint = closestPointOnPolyline(point, innerLine);
+          const innerProjected = projectOntoPolyline(innerPoint, reference);
+          let innerNormal = innerProjected.normal.slice();
+          if (innerNormal[0] * lateral[0] + innerNormal[1] * lateral[1] < 0) {
+            innerNormal = [-innerNormal[0], -innerNormal[1]];
+          }
+          const innerCurrentSigned = (innerPoint[0] - innerProjected.point[0]) * innerNormal[0]
+            + (innerPoint[1] - innerProjected.point[1]) * innerNormal[1];
+          const innerFinalMagnitude = Math.max(innerDistance, Math.abs(innerCurrentSigned));
+          const outerFinalMagnitude = innerFinalMagnitude + Math.max(
+            sideTarget,
+            Math.abs(currentMagnitude - Math.abs(innerCurrentSigned))
+          );
+          finalSigned = (isLeft ? -1 : 1) * outerFinalMagnitude;
+        }
       }
       return proj.toLL([
         projected.point[0] + normal[0] * finalSigned,

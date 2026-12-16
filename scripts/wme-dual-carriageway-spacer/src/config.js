@@ -33,6 +33,11 @@ export const state = {
   centerlineKeyHandler: null,
   centerlineDrawingId: 0,
   centerlinePendingConversions: 0,
+  centerlineOverlay: null,
+  centerlineOverlayUpdateId: 0,
+  centerlineOverlayTimer: null,
+  centerlineFinishRequested: false,
+  centerlineSelectionKey: null,
 };
 
 export const log = (...args) => console.log(`${SCRIPT_NAME}:`, ...args);

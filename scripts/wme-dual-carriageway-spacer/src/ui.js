@@ -117,6 +117,10 @@ export function onApplyClick() {
     setStatus('Select all segments of both carriageways or all four parallel roads first.', 'error');
     return;
   }
+  if (state.drawingCenterline) {
+    setStatus('Finish or cancel the drawn centerline before applying spacing.', 'error');
+    return;
+  }
   const selectionKey = ids.slice().sort((a, b) => a - b).join(',');
   let manualCenterline = state.manualCenterlineLL;
   if (
@@ -153,7 +157,16 @@ export function onApplyClick() {
 export function stopDrawingCenterline() {
   state.drawingCenterline = false;
   state.centerlinePendingConversions = 0;
+  state.centerlineFinishRequested = false;
   state.centerlineDrawingId++;
+  if (state.centerlineOverlayTimer) {
+    clearInterval(state.centerlineOverlayTimer);
+    state.centerlineOverlayTimer = null;
+  }
+  if (state.centerlineOverlay) {
+    state.centerlineOverlay.remove();
+    state.centerlineOverlay = null;
+  }
   if (state.centerlinePointerHandler) {
     document.removeEventListener('pointerdown', state.centerlinePointerHandler, true);
     state.centerlinePointerHandler = null;
@@ -167,6 +180,7 @@ export function stopDrawingCenterline() {
 
 export function finishDrawingCenterline(cancel = false) {
   if (!cancel && state.centerlinePendingConversions > 0) {
+    state.centerlineFinishRequested = true;
     setStatus('Finishing the centerline: waiting for the last map click to resolve.', 'info');
     return;
   }
@@ -174,6 +188,7 @@ export function finishDrawingCenterline(cancel = false) {
   if (cancel) {
     state.manualCenterlineLL = null;
     state.manualCenterlineSelectionKey = null;
+    state.centerlineSelectionKey = null;
     setStatus('Centerline drawing cancelled. Automatic midpoint centerline restored.', 'info');
     refreshStatus();
     return;
@@ -181,14 +196,112 @@ export function finishDrawingCenterline(cancel = false) {
   if (!Array.isArray(state.manualCenterlineLL) || state.manualCenterlineLL.length < 2) {
     state.manualCenterlineLL = null;
     state.manualCenterlineSelectionKey = null;
+    state.centerlineSelectionKey = null;
     setStatus('A centerline needs at least two map points.', 'error');
     refreshStatus();
     return;
   }
   const ids = currentSelectionIds();
-  state.manualCenterlineSelectionKey = ids.slice().sort((a, b) => a - b).join(',');
+  const selectionKey = ids.slice().sort((a, b) => a - b).join(',');
+  if (state.centerlineSelectionKey !== selectionKey) {
+    state.manualCenterlineLL = null;
+    state.manualCenterlineSelectionKey = null;
+    state.centerlineSelectionKey = null;
+    setStatus('The road selection changed during centerline drawing. Draw the centerline again.', 'error');
+    refreshStatus();
+    return;
+  }
+  state.manualCenterlineSelectionKey = selectionKey;
+  state.centerlineSelectionKey = null;
   setStatus(`Drawn centerline ready with ${state.manualCenterlineLL.length} points.`, 'ok');
   refreshStatus();
+}
+
+// What it does: Creates a pointer-transparent SVG preview over the WME map.
+// Why it exists: Manual centerline points otherwise have no visible feedback while drawing.
+// What problem it solves: Users can see the line and correct points before applying the spacing.
+export function ensureCenterlineOverlay() {
+  if (state.centerlineOverlay?.isConnected) return state.centerlineOverlay;
+  const mapElement =
+    document.querySelector('.ol-viewport') ||
+    document.querySelector('canvas')?.parentElement ||
+    document.querySelector('#map');
+  if (!mapElement) return null;
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'dcs-centerline-overlay');
+  svg.setAttribute('width', '100%');
+  svg.setAttribute('height', '100%');
+  const rect = mapElement.getBoundingClientRect();
+  svg.setAttribute('viewBox', `0 0 ${Math.max(1, rect.width)} ${Math.max(1, rect.height)}`);
+  Object.assign(svg.style, {
+    position: 'absolute',
+    inset: '0',
+    width: '100%',
+    height: '100%',
+    pointerEvents: 'none',
+    zIndex: '1000',
+  });
+  mapElement.appendChild(svg);
+  state.centerlineOverlay = svg;
+  return svg;
+}
+
+export async function updateCenterlineOverlay(drawingId) {
+  const svg = ensureCenterlineOverlay();
+  if (!svg) return;
+  const mapElement = svg.parentElement;
+  if (mapElement) {
+    const rect = mapElement.getBoundingClientRect();
+    svg.setAttribute('viewBox', `0 0 ${Math.max(1, rect.width)} ${Math.max(1, rect.height)}`);
+  }
+  if (!state.drawingCenterline || state.centerlineDrawingId !== drawingId) return;
+  if (!state.sdk?.Map?.getMapPixelFromLonLat) return;
+  const updateId = ++state.centerlineOverlayUpdateId;
+  const pixels = [];
+  for (const [lon, lat] of state.manualCenterlineLL) {
+    try {
+      const pixel = await state.sdk.Map.getMapPixelFromLonLat({ lonLat: { lon, lat } });
+      if (
+        state.drawingCenterline &&
+        state.centerlineDrawingId === drawingId &&
+        pixel &&
+        Number.isFinite(pixel.x) &&
+        Number.isFinite(pixel.y)
+      ) {
+        pixels.push({ x: pixel.x, y: pixel.y });
+      }
+    } catch (err) {
+      log('centerline preview conversion failed', err);
+    }
+  }
+  if (
+    !state.drawingCenterline ||
+    state.centerlineDrawingId !== drawingId ||
+    state.centerlineOverlayUpdateId !== updateId
+  ) return;
+  svg.replaceChildren();
+  if (pixels.length > 1) {
+    const polyline = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+    polyline.setAttribute('points', pixels.map((point) => `${point.x},${point.y}`).join(' '));
+    polyline.setAttribute('fill', 'none');
+    polyline.setAttribute('stroke', '#00aaff');
+    polyline.setAttribute('stroke-width', '4');
+    polyline.setAttribute('stroke-opacity', '0.75');
+    polyline.setAttribute('stroke-linecap', 'round');
+    polyline.setAttribute('stroke-linejoin', 'round');
+    svg.appendChild(polyline);
+  }
+  for (const point of pixels) {
+    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    circle.setAttribute('cx', String(point.x));
+    circle.setAttribute('cy', String(point.y));
+    circle.setAttribute('r', '5');
+    circle.setAttribute('fill', '#00aaff');
+    circle.setAttribute('fill-opacity', '0.75');
+    circle.setAttribute('stroke', '#ffffff');
+    circle.setAttribute('stroke-width', '1.5');
+    svg.appendChild(circle);
+  }
 }
 
 export function startDrawingCenterline() {
@@ -198,20 +311,28 @@ export function startDrawingCenterline() {
   }
   state.manualCenterlineLL = [];
   state.manualCenterlineSelectionKey = null;
+  const startIds = currentSelectionIds();
+  state.centerlineSelectionKey = startIds.slice().sort((a, b) => a - b).join(',');
   state.centerlinePendingConversions = 0;
+  state.centerlineFinishRequested = false;
   state.drawingCenterline = true;
   state.centerlineDrawingId++;
   const drawingId = state.centerlineDrawingId;
   let nextPointIndex = 0;
   const pendingPoints = new Map();
   if (state.ui?.drawCenterline) state.ui.drawCenterline.textContent = 'Finish centerline';
+  ensureCenterlineOverlay();
+  if (state.centerlineOverlayTimer) clearInterval(state.centerlineOverlayTimer);
+  state.centerlineOverlayTimer = setInterval(() => {
+    if (state.drawingCenterline) updateCenterlineOverlay(drawingId);
+  }, 300);
 
   state.centerlinePointerHandler = async (event) => {
     if (!state.drawingCenterline || event.target?.closest?.('.dcs-centerline-control')) return;
     const mapElement =
-      document.querySelector('#map') ||
       document.querySelector('.ol-viewport') ||
-      document.querySelector('canvas');
+      document.querySelector('canvas') ||
+      document.querySelector('#map');
     if (!mapElement?.contains(event.target) && event.target !== mapElement) return;
     event.preventDefault();
     event.stopPropagation();
@@ -232,12 +353,19 @@ export function startDrawingCenterline() {
       state.manualCenterlineLL = [...pendingPoints.entries()]
         .sort((a, b) => a[0] - b[0])
         .map((entry) => entry[1]);
+      updateCenterlineOverlay(drawingId);
       setStatus(`Centerline point ${state.manualCenterlineLL.length} added. Press Enter or Finish to apply.`, 'info');
     } catch (err) {
       log('centerline point conversion failed', err);
       setStatus('Could not convert that map click to a centerline point.', 'error');
     } finally {
-      state.centerlinePendingConversions = Math.max(0, state.centerlinePendingConversions - 1);
+      if (state.centerlineDrawingId === drawingId) {
+        state.centerlinePendingConversions = Math.max(0, state.centerlinePendingConversions - 1);
+        if (state.centerlinePendingConversions === 0 && state.centerlineFinishRequested) {
+          state.centerlineFinishRequested = false;
+          finishDrawingCenterline(false);
+        }
+      }
     }
   };
   state.centerlineKeyHandler = (event) => {
@@ -280,7 +408,7 @@ export async function initUi() {
         <h4 style="margin:0 0 8px 0;">Dual Carriageway Spacer</h4>
         <p style="margin:0 0 8px 0;font-size:12px;color:#555;">
           Select every segment of both carriageways, or all four parallel roads. For four roads, the center field
-          controls the gap between the middle pair and the side field controls both outer gaps. Connected roads follow.
+          controls the gap between the inner pair and the side field controls each outer-to-inner gap.
         </p>
         <div style="margin-bottom:6px;">
           <label for="dcs-gap" style="font-weight:bold;">Center gap (m)</label><br>
@@ -338,6 +466,7 @@ export async function initUi() {
     if (state.drawingCenterline) stopDrawingCenterline();
     state.manualCenterlineLL = null;
     state.manualCenterlineSelectionKey = null;
+    state.centerlineSelectionKey = null;
     setStatus('Automatic midpoint centerline restored.', 'info');
     refreshStatus();
   });
