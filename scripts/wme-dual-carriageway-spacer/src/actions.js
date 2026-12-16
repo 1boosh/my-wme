@@ -101,7 +101,26 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
       const a = measureChain(xy[i], xy[i + 1]);
       const b = measureChain(xy[i + 1], xy[i]);
       if (!a || !b) return { error: 'Could not determine the order or spacing of the four roads; make sure they are parallel and do not overlap.' };
-      const gaps = a.concat(b).map((row) => row.gap);
+      // What it does: Omits shared merge vertices and near-zero-distance taper vertices from gap statistics.
+      // Why it exists: A zero-gap junction must not set the target based on non-parallel merge geometry.
+      // What problem it solves: Prevents the actual parallel road section from being over-widened.
+      const sharedNodes = [...orderedChains[i].nodeIdx.keys()].filter((nid) =>
+        orderedChains[i + 1].nodeIdx.has(nid)
+      );
+      const sharedA = new Set(sharedNodes.map((nid) => orderedChains[i].nodeIdx.get(nid)));
+      const sharedB = new Set(sharedNodes.map((nid) => orderedChains[i + 1].nodeIdx.get(nid)));
+      const filterRows = (rows, line, otherLine, sharedIndices) =>
+        rows.filter((row, index) => {
+          if (sharedIndices.has(index)) return false;
+          const nearest = closestPointOnPolyline(line[index], otherLine);
+          return Math.hypot(line[index][0] - nearest[0], line[index][1] - nearest[1]) > 1;
+        });
+      let measuredRows = [
+        ...filterRows(a, xy[i], xy[i + 1], sharedA),
+        ...filterRows(b, xy[i + 1], xy[i], sharedB),
+      ];
+      if (!measuredRows.length) measuredRows = a.concat(b);
+      const gaps = measuredRows.map((row) => row.gap);
       const sum = gaps.reduce((total, gap) => total + gap, 0);
       const min = Math.min(...gaps);
       const max = Math.max(...gaps);
@@ -481,12 +500,40 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
     for (const nid of rb.fixed) fixedNodes.add(nid);
   }
 
-  const nodeNew = new Map();
+  // What it does: Resolves one coordinate per node shared by multiple planned chains.
+  // Why it exists: Independently offset chains can otherwise propose conflicting coordinates for one WME node.
+  // What problem it solves: Keeps shared junctions and segment endpoints coincident and prevents lane kinks.
+  const nodeRefs = new Map();
   plan.chains.forEach((chain, ci) => {
     chain.nodeIdx.forEach((idx, nid) => {
-      if (plan.newLL[ci] && !fixedNodes.has(nid)) nodeNew.set(nid, plan.newLL[ci][idx]);
+      if (!nodeRefs.has(nid)) nodeRefs.set(nid, []);
+      nodeRefs.get(nid).push({ ci, idx });
     });
   });
+  const nodeNew = new Map();
+  const resolvedNodes = new Map();
+  for (const [nid, refs] of nodeRefs) {
+    const original = plan.chains[refs[0].ci].ll[refs[0].idx].slice();
+    const untouched = refs.some(({ ci }) => !plan.newLL[ci]);
+    let coordinates = original;
+    if (!fixedNodes.has(nid) && !untouched) {
+      let preferredInner = null;
+      if (plan.chainCount === 4) {
+        const sharedIndexes = new Set(refs.map(({ ci }) => ci));
+        if (sharedIndexes.has(0) && sharedIndexes.has(1)) preferredInner = 1;
+        else if (sharedIndexes.has(3) && sharedIndexes.has(2)) preferredInner = 2;
+      }
+      const candidates = preferredInner === null
+        ? refs.map(({ ci, idx }) => plan.newLL[ci][idx])
+        : refs.filter(({ ci }) => ci === preferredInner).map(({ ci, idx }) => plan.newLL[ci][idx]);
+      coordinates = candidates.reduce(
+        (sum, point) => [sum[0] + point[0] / candidates.length, sum[1] + point[1] / candidates.length],
+        [0, 0]
+      );
+      nodeNew.set(nid, coordinates);
+    }
+    resolvedNodes.set(nid, coordinates);
+  }
 
   const chainNodeIds = new Set();
   for (const chain of plan.chains) for (const nid of chain.nodeIdx.keys()) chainNodeIds.add(nid);
@@ -521,8 +568,8 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
     if (!plan.newLL[ci]) return;
     for (const entry of chain.order) {
       const coords = plan.newLL[ci].slice(entry.start, entry.end + 1).map((c) => [c[0], c[1]]);
-      if (fixedNodes.has(entry.fromNode)) coords[0] = chain.ll[entry.start].slice();
-      if (fixedNodes.has(entry.toNode)) coords[coords.length - 1] = chain.ll[entry.end].slice();
+      if (resolvedNodes.has(entry.fromNode)) coords[0] = resolvedNodes.get(entry.fromNode).slice();
+      if (resolvedNodes.has(entry.toNode)) coords[coords.length - 1] = resolvedNodes.get(entry.toNode).slice();
       if (entry.reversed) coords.reverse();
       geoms.set(entry.id, coords);
     }

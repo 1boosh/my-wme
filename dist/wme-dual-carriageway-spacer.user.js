@@ -327,35 +327,46 @@
   });
 
   // scripts/wme-dual-carriageway-spacer/src/segments.js
-  function orderChain(comp, segs, nodeSegs) {
-    const nodeIds = /* @__PURE__ */ new Set();
+  function orderChain(comp, segs, chainLinks) {
+    const componentIds = new Set(comp);
+    const componentLinks = /* @__PURE__ */ new Map();
     for (const id of comp) {
-      const s = segs.get(id);
-      nodeIds.add(s.fromNodeId);
-      nodeIds.add(s.toNodeId);
+      const segment = segs.get(id);
+      for (const nid of [segment.fromNodeId, segment.toNodeId]) {
+        const partner = chainLinks.get(nid)?.get(id);
+        if (!componentIds.has(partner)) continue;
+        if (!componentLinks.has(nid)) componentLinks.set(nid, /* @__PURE__ */ new Map());
+        componentLinks.get(nid).set(id, partner);
+      }
     }
     const endpoints = [];
-    for (const nid of nodeIds) {
-      const deg = nodeSegs.get(nid).length;
-      if (deg > 2) {
-        return { error: `Node ${nid} joins ${deg} selected segments - each carriageway must be a single line, not a branch.` };
+    for (const id of comp) {
+      const segment = segs.get(id);
+      for (const nid of [segment.fromNodeId, segment.toNodeId]) {
+        if (!componentLinks.get(nid)?.has(id)) endpoints.push({ id, nid });
       }
-      if (deg === 1) endpoints.push(nid);
     }
     if (endpoints.length !== 2) {
       return { error: "A carriageway forms a loop or has a gap in the selection - select one continuous line per direction." };
     }
     const order = [];
-    let cur = endpoints[0];
-    let prev = null;
-    for (let k = 0; k < comp.length; k++) {
-      const nextId = nodeSegs.get(cur).find((id) => id !== prev);
-      const s = segs.get(nextId);
-      const reversed = s.fromNodeId !== cur;
-      const toNode = reversed ? s.fromNodeId : s.toNodeId;
-      order.push({ id: nextId, reversed, fromNode: cur, toNode });
-      cur = toNode;
-      prev = nextId;
+    let currentId = endpoints[0].id;
+    let currentNode = endpoints[0].nid;
+    const orderedIds = /* @__PURE__ */ new Set();
+    while (currentId != null && !orderedIds.has(currentId)) {
+      if (!componentIds.has(currentId)) {
+        return { error: "The selected roads do not form a continuous line." };
+      }
+      orderedIds.add(currentId);
+      const segment = segs.get(currentId);
+      const reversed = segment.fromNodeId !== currentNode;
+      const toNode = reversed ? segment.fromNodeId : segment.toNodeId;
+      order.push({ id: currentId, reversed, fromNode: currentNode, toNode });
+      currentId = componentLinks.get(toNode)?.get(currentId) ?? null;
+      currentNode = toNode;
+    }
+    if (orderedIds.size !== comp.length) {
+      return { error: "The selected roads form more than one line or an unsupported loop." };
     }
     const ll = [];
     const nodeIdx = /* @__PURE__ */ new Map();
@@ -392,6 +403,54 @@
         nodeSegs.get(nid).push(s.id);
       }
     }
+    const chainLinks = /* @__PURE__ */ new Map();
+    const linkedSegments = new Map([...segs.keys()].map((id) => [id, /* @__PURE__ */ new Set()]));
+    for (const [nid, attached] of nodeSegs) {
+      if (attached.length < 2) continue;
+      const origin = segs.get(attached[0]).geometry.coordinates[segs.get(attached[0]).fromNodeId === nid ? 0 : segs.get(attached[0]).geometry.coordinates.length - 1];
+      const latScale = Math.cos(origin[1] * Math.PI / 180);
+      const directions = /* @__PURE__ */ new Map();
+      for (const id of attached) {
+        const segment = segs.get(id);
+        const coordinates = segment.geometry.coordinates;
+        const fromNode = segment.fromNodeId === nid;
+        const start = fromNode ? 0 : coordinates.length - 1;
+        const step = fromNode ? 1 : -1;
+        const point = coordinates[start];
+        for (let i = start + step; i >= 0 && i < coordinates.length; i += step) {
+          const dx = (coordinates[i][0] - point[0]) * latScale;
+          const dy = coordinates[i][1] - point[1];
+          const length = Math.hypot(dx, dy);
+          if (length > 1e-12) {
+            directions.set(id, [dx / length, dy / length]);
+            break;
+          }
+        }
+      }
+      let bestPair = null;
+      let bestDot = -0.25;
+      for (let i = 0; i < attached.length; i++) {
+        const a = directions.get(attached[i]);
+        if (!a) continue;
+        for (let j = i + 1; j < attached.length; j++) {
+          const b = directions.get(attached[j]);
+          if (!b) continue;
+          const dot = a[0] * b[0] + a[1] * b[1];
+          if (dot <= bestDot) {
+            bestDot = dot;
+            bestPair = [attached[i], attached[j]];
+          }
+        }
+      }
+      if (bestPair) {
+        const [a, b] = bestPair;
+        if (!chainLinks.has(nid)) chainLinks.set(nid, /* @__PURE__ */ new Map());
+        chainLinks.get(nid).set(a, b);
+        chainLinks.get(nid).set(b, a);
+        linkedSegments.get(a).add(b);
+        linkedSegments.get(b).add(a);
+      }
+    }
     const seen = /* @__PURE__ */ new Set();
     const comps = [];
     for (const startId of segs.keys()) {
@@ -402,13 +461,10 @@
       while (stack.length) {
         const cur = stack.pop();
         comp.push(cur);
-        const s = segs.get(cur);
-        for (const nid of [s.fromNodeId, s.toNodeId]) {
-          for (const other of nodeSegs.get(nid)) {
-            if (!seen.has(other)) {
-              seen.add(other);
-              stack.push(other);
-            }
+        for (const other of linkedSegments.get(cur)) {
+          if (!seen.has(other)) {
+            seen.add(other);
+            stack.push(other);
           }
         }
       }
@@ -421,7 +477,7 @@
     }
     const chains = [];
     for (const comp of comps) {
-      const chain = orderChain(comp, segs, nodeSegs);
+      const chain = orderChain(comp, segs, chainLinks);
       if (chain.error) return chain;
       chains.push(chain);
     }
@@ -500,7 +556,22 @@
         const a = measureChain(xy[i], xy[i + 1]);
         const b = measureChain(xy[i + 1], xy[i]);
         if (!a || !b) return { error: "Could not determine the order or spacing of the four roads; make sure they are parallel and do not overlap." };
-        const gaps2 = a.concat(b).map((row) => row.gap);
+        const sharedNodes = [...orderedChains[i].nodeIdx.keys()].filter(
+          (nid) => orderedChains[i + 1].nodeIdx.has(nid)
+        );
+        const sharedA = new Set(sharedNodes.map((nid) => orderedChains[i].nodeIdx.get(nid)));
+        const sharedB = new Set(sharedNodes.map((nid) => orderedChains[i + 1].nodeIdx.get(nid)));
+        const filterRows = (rows2, line, otherLine, sharedIndices) => rows2.filter((row, index) => {
+          if (sharedIndices.has(index)) return false;
+          const nearest = closestPointOnPolyline(line[index], otherLine);
+          return Math.hypot(line[index][0] - nearest[0], line[index][1] - nearest[1]) > 1;
+        });
+        let measuredRows = [
+          ...filterRows(a, xy[i], xy[i + 1], sharedA),
+          ...filterRows(b, xy[i + 1], xy[i], sharedB)
+        ];
+        if (!measuredRows.length) measuredRows = a.concat(b);
+        const gaps2 = measuredRows.map((row) => row.gap);
         const sum2 = gaps2.reduce((total, gap) => total + gap, 0);
         const min2 = Math.min(...gaps2);
         const max2 = Math.max(...gaps2);
@@ -809,12 +880,35 @@
       }
       for (const nid of rb.fixed) fixedNodes.add(nid);
     }
-    const nodeNew = /* @__PURE__ */ new Map();
+    const nodeRefs = /* @__PURE__ */ new Map();
     plan.chains.forEach((chain, ci) => {
       chain.nodeIdx.forEach((idx, nid) => {
-        if (plan.newLL[ci] && !fixedNodes.has(nid)) nodeNew.set(nid, plan.newLL[ci][idx]);
+        if (!nodeRefs.has(nid)) nodeRefs.set(nid, []);
+        nodeRefs.get(nid).push({ ci, idx });
       });
     });
+    const nodeNew = /* @__PURE__ */ new Map();
+    const resolvedNodes = /* @__PURE__ */ new Map();
+    for (const [nid, refs] of nodeRefs) {
+      const original = plan.chains[refs[0].ci].ll[refs[0].idx].slice();
+      const untouched = refs.some(({ ci }) => !plan.newLL[ci]);
+      let coordinates = original;
+      if (!fixedNodes.has(nid) && !untouched) {
+        let preferredInner = null;
+        if (plan.chainCount === 4) {
+          const sharedIndexes = new Set(refs.map(({ ci }) => ci));
+          if (sharedIndexes.has(0) && sharedIndexes.has(1)) preferredInner = 1;
+          else if (sharedIndexes.has(3) && sharedIndexes.has(2)) preferredInner = 2;
+        }
+        const candidates = preferredInner === null ? refs.map(({ ci, idx }) => plan.newLL[ci][idx]) : refs.filter(({ ci }) => ci === preferredInner).map(({ ci, idx }) => plan.newLL[ci][idx]);
+        coordinates = candidates.reduce(
+          (sum, point) => [sum[0] + point[0] / candidates.length, sum[1] + point[1] / candidates.length],
+          [0, 0]
+        );
+        nodeNew.set(nid, coordinates);
+      }
+      resolvedNodes.set(nid, coordinates);
+    }
     const chainNodeIds = /* @__PURE__ */ new Set();
     for (const chain of plan.chains) for (const nid of chain.nodeIdx.keys()) chainNodeIds.add(nid);
     const affected = /* @__PURE__ */ new Map();
@@ -843,8 +937,8 @@
       if (!plan.newLL[ci]) return;
       for (const entry of chain.order) {
         const coords = plan.newLL[ci].slice(entry.start, entry.end + 1).map((c) => [c[0], c[1]]);
-        if (fixedNodes.has(entry.fromNode)) coords[0] = chain.ll[entry.start].slice();
-        if (fixedNodes.has(entry.toNode)) coords[coords.length - 1] = chain.ll[entry.end].slice();
+        if (resolvedNodes.has(entry.fromNode)) coords[0] = resolvedNodes.get(entry.fromNode).slice();
+        if (resolvedNodes.has(entry.toNode)) coords[coords.length - 1] = resolvedNodes.get(entry.toNode).slice();
         if (entry.reversed) coords.reverse();
         geoms.set(entry.id, coords);
       }
