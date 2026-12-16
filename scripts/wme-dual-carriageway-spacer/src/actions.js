@@ -9,7 +9,7 @@
  */
 
 import { DEFAULTS, MAX_PLAUSIBLE_GAP_M, MAX_TARGET_M, MIN_TARGET_M, SCRIPT_NAME, state } from './config.js';
-import { closestPointOnPolyline, makeProjector, measureChain, shiftedXY } from './geometry.js';
+import { closestPointOnPolyline, makeProjector, measureChain, shiftedXY, tangentAt } from './geometry.js';
 import { buildChains } from './segments.js';
 import {
   canEditNode,
@@ -31,10 +31,18 @@ export function compassName(bearing) {
 // What it does: Builds the geometry plan and chose side labels and movement weights.
 // Why it exists: The UI and mutation executor must use the exact same target and chain data.
 // What problem it solves: Prevents stale or mismatched planning before an edit is attempted.
-export function planShift(ids, target, widenOnly, mode = 'both') {
+export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = target) {
   const built = buildChains(ids);
   if (built.error) return built;
   const { chains } = built;
+  if (!Number.isFinite(target) || target < MIN_TARGET_M || target > MAX_TARGET_M) {
+    return { error: `Center gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.` };
+  }
+  if (chains.length === 4) {
+    if (!Number.isFinite(sideTarget) || sideTarget < MIN_TARGET_M || sideTarget > MAX_TARGET_M) {
+      return { error: `Side gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.` };
+    }
+  }
 
   let sumLon = 0;
   let sumLat = 0;
@@ -47,7 +55,103 @@ export function planShift(ids, target, widenOnly, mode = 'both') {
     }
   }
   const proj = makeProjector(sumLon / count, sumLat / count);
-  const xy = chains.map((c) => c.ll.map(proj.toXY));
+  let xy = chains.map((c) => c.ll.map(proj.toXY));
+
+  // What it does: Orders four selected roads across their shared lateral axis and plans
+  // independent offsets for the middle and two outer gaps.
+  // Why it exists: Four parallel roads have three adjacent gaps rather than one opposing pair.
+  // What problem it solves: Prevents applying a single two-carriageway target to every interval.
+  if (chains.length === 4) {
+    let cx = 0;
+    let cy = 0;
+    let pointCount = 0;
+    for (const line of xy) {
+      for (const point of line) {
+        cx += point[0];
+        cy += point[1];
+        pointCount++;
+      }
+    }
+    cx /= pointCount;
+    cy /= pointCount;
+    let xx = 0;
+    let yy = 0;
+    let xyCov = 0;
+    for (const line of xy) {
+      for (const point of line) {
+        const dx = point[0] - cx;
+        const dy = point[1] - cy;
+        xx += dx * dx;
+        yy += dy * dy;
+        xyCov += dx * dy;
+      }
+    }
+    const axisAngle = 0.5 * Math.atan2(2 * xyCov, xx - yy);
+    const lateral = [-Math.sin(axisAngle), Math.cos(axisAngle)];
+    const lateralPositions = xy.map((line) => {
+      const mean = line.reduce((sum, point) => sum + point[0] * lateral[0] + point[1] * lateral[1], 0) / line.length;
+      return mean;
+    });
+    const order = [0, 1, 2, 3].sort((a, b) => lateralPositions[a] - lateralPositions[b]);
+    xy = order.map((idx) => xy[idx]);
+    const orderedChains = order.map((idx) => chains[idx]);
+
+    const intervals = [];
+    for (let i = 0; i < 3; i++) {
+      const a = measureChain(xy[i], xy[i + 1]);
+      const b = measureChain(xy[i + 1], xy[i]);
+      if (!a || !b) return { error: 'Could not determine the order or spacing of the four roads; make sure they are parallel and do not overlap.' };
+      const gaps = a.concat(b).map((row) => row.gap);
+      const sum = gaps.reduce((total, gap) => total + gap, 0);
+      const min = Math.min(...gaps);
+      const max = Math.max(...gaps);
+      intervals.push({ min, max, avg: sum / gaps.length });
+    }
+
+    for (const gap of intervals) {
+      if (gap.avg > MAX_PLAUSIBLE_GAP_M) {
+        return { error: `Adjacent selected roads are ${gap.avg.toFixed(0)} m apart on average - that does not look like a set of parallel carriageways.` };
+      }
+    }
+
+    const changes = intervals.map((gap, i) => {
+      const desired = i === 1 ? target : sideTarget;
+      const delta = desired - gap.avg;
+      return widenOnly && delta < 0 ? 0 : delta;
+    });
+    const offsets = [0];
+    for (const change of changes) offsets.push(offsets[offsets.length - 1] + change);
+    const meanOffset = offsets.reduce((sum, offset) => sum + offset, 0) / offsets.length;
+    for (let i = 0; i < offsets.length; i++) offsets[i] -= meanOffset;
+
+    const newLL = xy.map((line, chainIndex) => {
+      const shifted = line.map((point, pointIndex) => {
+        const tangent = tangentAt(line, pointIndex);
+        let normal = [-tangent[1], tangent[0]];
+        if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) normal = [-normal[0], -normal[1]];
+        return proj.toLL([
+          point[0] + normal[0] * offsets[chainIndex],
+          point[1] + normal[1] * offsets[chainIndex],
+        ]);
+      });
+      return shifted;
+    });
+    return {
+      chains: orderedChains,
+      proj,
+      stats: {
+        min: Math.min(...intervals.map((gap) => gap.min)),
+        max: Math.max(...intervals.map((gap) => gap.max)),
+        avg: intervals[1].avg,
+      },
+      intervals,
+      newLL,
+      sides: null,
+      weights: null,
+      mode: 'both',
+      chainCount: 4,
+    };
+  }
 
   const rows = [measureChain(xy[0], xy[1]), measureChain(xy[1], xy[0])];
   if (!rows[0] || !rows[1]) {
@@ -92,7 +196,7 @@ export function planShift(ids, target, widenOnly, mode = 'both') {
   if (chosen !== 'both') weights[sides[chosen].idx] = 1;
 
   const newLL = xy.map((p, i) => (weights[i] === 0 ? null : shiftedXY(p, rows[i], target, widenOnly, weights[i]).map(proj.toLL)));
-  return { chains, proj, stats, newLL, sides, weights, mode: chosen };
+  return { chains, proj, stats, newLL, sides, weights, mode: chosen, chainCount: 2 };
 }
 
 function fail(message) {
@@ -353,7 +457,7 @@ function movePermanentHazard(move, hazardApi) {
 // and can best be preserved by a final all-or-nothing preparation step.
 // What problem it solves: Prevents create/fix/delete patterns, split partial edits, and
 // invalid or loaded-out-of-sync segment mutations.
-export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = 'both') {
+export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = 'both', sideTarget = target) {
   if (!Number.isFinite(target) || target < MIN_TARGET_M || target > MAX_TARGET_M) {
     return fail(`Target gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
   }
@@ -361,8 +465,11 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
   if (editingFlag('isPracticeModeOn') === true) return fail('Not available in practice mode.');
   if (editingFlag('isSnapshotModeOn') === true) return fail('Not available in snapshot mode.');
 
-  const plan = planShift(ids, target, widenOnly, mode);
+  const plan = planShift(ids, target, widenOnly, mode, sideTarget);
   if (plan.error) return fail(plan.error);
+  if (plan.chainCount === 4 && (!Number.isFinite(sideTarget) || sideTarget < MIN_TARGET_M || sideTarget > MAX_TARGET_M)) {
+    return fail(`Side gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
+  }
 
   const selected = new Set(ids);
   const fixedNodes = new Set();
@@ -514,7 +621,9 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
     hazardMoves.push({ hazard, id, geometry: translated, isSchoolZone });
   }
 
-  const description = `Set carriageway gap to ${target} m`;
+  const description = plan.chainCount === 4
+    ? `Set four-road gaps to ${target} m center and ${sideTarget} m sides`
+    : `Set carriageway gap to ${target} m`;
   const run =
     typeof state.sdk.Editing.doActions === 'function'
       ? (fn) => state.sdk.Editing.doActions(fn, description)
@@ -550,10 +659,13 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
   }
 
   const s = plan.stats;
+  const completionMessage = plan.chainCount === 4
+    ? `Done: center gap ${plan.intervals[1].avg.toFixed(1)} m → ${widenOnly ? 'at least ' : ''}${target} m; side gaps ${plan.intervals[0].avg.toFixed(1)} / ${plan.intervals[2].avg.toFixed(1)} m → ${widenOnly ? 'at least ' : ''}${sideTarget} m. `
+    : `Done: gap was ${s.min.toFixed(1)}–${s.max.toFixed(1)} m (avg ${s.avg.toFixed(1)}) → ${widenOnly ? 'at least ' : ''}${target} m. `;
   return {
     ok: true,
     message:
-      `Done: gap was ${s.min.toFixed(1)}–${s.max.toFixed(1)} m (avg ${s.avg.toFixed(1)}) → ${widenOnly ? 'at least ' : ''}${target} m. ` +
+      completionMessage +
       `${nodeNew.size} nodes moved, ${ids.length} segments reshaped, ${affected.size} connected road(s) adjusted.` +
       (fixedNodes.size
         ? ` ${fixedNodes.size} roundabout connection node(s) left in place - adjust them by hand.`

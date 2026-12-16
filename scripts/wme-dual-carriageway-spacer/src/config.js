@@ -12,7 +12,7 @@
 export const SCRIPT_ID = 'wme-dual-carriageway-spacer';
 export const SCRIPT_NAME = 'WME Dual Carriageway Spacer';
 export const STORAGE_KEY = 'WME_DCSpacer';
-export const DEFAULTS = { gap: 16, widenOnly: false, keepRoundabout: true };
+export const DEFAULTS = { gap: 16, sideGap: 16, widenOnly: false, keepRoundabout: true };
 export const EARTH_RADIUS_M = 6371008.8;
 export const MAX_PLAUSIBLE_GAP_M = 150;
 export const MIN_TARGET_M = 2;

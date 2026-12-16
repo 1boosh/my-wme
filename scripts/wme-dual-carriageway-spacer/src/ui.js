@@ -38,6 +38,7 @@ export function updateModeOptions(plan, ids) {
     state.lastSelectionKey = key;
     state.ui.mode.value = 'both';
   }
+  state.ui.modeContainer.hidden = plan?.chainCount === 4;
   const [optBoth, optHigh, optLow] = state.ui.mode.options;
   optBoth.text = 'Both roads (the change is split between them)';
   if (plan && plan.sides) {
@@ -59,10 +60,18 @@ export function refreshStatus() {
   const ids = currentSelectionIds();
   if (!ids.length) {
     updateModeOptions(null, ids);
-    setStatus('Select all segments of BOTH carriageways (Shift+click), without the connecting roads.', 'info');
+    setStatus('Select every segment of both carriageways or all four parallel roads, without the connecting roads.', 'info');
     return;
   }
-  const plan = planShift(ids, parseFloat(state.ui.gap.value) || state.settings.gap, state.ui.widenOnly.checked);
+  const parsedGap = parseFloat(state.ui.gap.value);
+  const parsedSideGap = parseFloat(state.ui.sideGap.value);
+  const plan = planShift(
+    ids,
+    Number.isFinite(parsedGap) ? parsedGap : NaN,
+    state.ui.widenOnly.checked,
+    state.ui.mode.value,
+    Number.isFinite(parsedSideGap) ? parsedSideGap : NaN
+  );
   if (plan.error) {
     updateModeOptions(null, ids);
     setStatus(plan.error, 'error');
@@ -70,16 +79,21 @@ export function refreshStatus() {
   }
   updateModeOptions(plan, ids);
   const mode = state.ui.mode.value;
-  const moving = mode === 'both' ? plan.chains : [plan.chains[plan.sides[mode].idx]];
+  const moving = plan.chainCount === 4 || mode === 'both'
+    ? plan.chains
+    : [plan.chains[plan.sides[mode].idx]];
   const s = plan.stats;
   let rbNote = '';
   if (state.ui.keepRb.checked) {
     const rb = findRoundaboutNodes(moving, new Set(ids));
     if (rb.fixed.size) rbNote = ` ${rb.fixed.size} roundabout connection(s) will stay in place.`;
   }
-  const modeNote = mode === 'both' ? '' : ` Only the road on the ${plan.sides[mode].label} side will move.`;
+  const modeNote = mode === 'both' || plan.chainCount === 4 ? '' : ` Only the road on the ${plan.sides[mode].label} side will move.`;
+  const gapNote = plan.chainCount === 4
+    ? ` Current gaps (left to right): ${plan.intervals.map((gap) => gap.avg.toFixed(1)).join(' / ')} m; target center ${parsedGap} m and sides ${parsedSideGap} m.`
+    : ` Current gap: min ${s.min.toFixed(1)} m · avg ${s.avg.toFixed(1)} m · max ${s.max.toFixed(1)} m.`;
   setStatus(
-    `${ids.length} segments selected. Current gap: min ${s.min.toFixed(1)} m · avg ${s.avg.toFixed(1)} m · max ${s.max.toFixed(1)} m.${modeNote}${rbNote}`,
+    `${ids.length} segments selected.${gapNote}${modeNote}${rbNote}`,
     'info'
   );
 }
@@ -87,16 +101,18 @@ export function refreshStatus() {
 export function onApplyClick() {
   const ids = currentSelectionIds();
   if (!ids.length) {
-    setStatus('Select all segments of BOTH carriageways first.', 'error');
+    setStatus('Select all segments of both carriageways or all four parallel roads first.', 'error');
     return;
   }
   const target = parseFloat(state.ui.gap.value);
+  const sideTarget = parseFloat(state.ui.sideGap.value);
   state.settings.gap = Number.isFinite(target) ? target : state.settings.gap;
+  state.settings.sideGap = Number.isFinite(sideTarget) ? sideTarget : state.settings.sideGap;
   state.settings.widenOnly = state.ui.widenOnly.checked;
   state.settings.keepRoundabout = state.ui.keepRb.checked;
   saveSettings();
 
-  const result = runShift(ids, target, state.settings.widenOnly, state.settings.keepRoundabout, state.ui.mode.value);
+  const result = runShift(ids, target, state.settings.widenOnly, state.settings.keepRoundabout, state.ui.mode.value, sideTarget);
   setStatus(result.message, result.ok ? 'ok' : 'error');
   log(result.message);
 }
@@ -125,15 +141,20 @@ export async function initUi() {
       <div style="padding:8px 10px;">
         <h4 style="margin:0 0 8px 0;">Dual Carriageway Spacer</h4>
         <p style="margin:0 0 8px 0;font-size:12px;color:#555;">
-          Select every segment of both directions of the road, then press the button. Both sides are pushed apart
-          (perpendicular to the road) until the gap equals the value below. Connected roads follow.
+          Select every segment of both carriageways, or all four parallel roads. For four roads, the center field
+          controls the gap between the middle pair and the side field controls both outer gaps. Connected roads follow.
         </p>
         <div style="margin-bottom:6px;">
-          <label for="dcs-gap" style="font-weight:bold;">Gap between carriageways (m)</label><br>
+          <label for="dcs-gap" style="font-weight:bold;">Center gap (m)</label><br>
           <input id="dcs-gap" type="number" min="${MIN_TARGET_M}" max="${MAX_TARGET_M}" step="0.5"
                  style="width:80px;padding:2px 4px;" value="${state.settings.gap}">
         </div>
         <div style="margin-bottom:6px;">
+          <label for="dcs-side-gap" style="font-weight:bold;">Side gaps (m)</label><br>
+          <input id="dcs-side-gap" type="number" min="${MIN_TARGET_M}" max="${MAX_TARGET_M}" step="0.5"
+                 style="width:80px;padding:2px 4px;" value="${state.settings.sideGap}">
+        </div>
+        <div id="dcs-mode-container" style="margin-bottom:6px;">
           <label for="dcs-mode" style="font-weight:bold;">Which road moves</label><br>
           <select id="dcs-mode" style="max-width:100%;padding:2px 4px;">
             <option value="both">Both roads (the change is split between them)</option>
@@ -153,7 +174,9 @@ export async function initUi() {
 
   state.ui = {
     gap: tabPane.querySelector('#dcs-gap'),
+    sideGap: tabPane.querySelector('#dcs-side-gap'),
     mode: tabPane.querySelector('#dcs-mode'),
+    modeContainer: tabPane.querySelector('#dcs-mode-container'),
     widenOnly: tabPane.querySelector('#dcs-widen-only'),
     keepRb: tabPane.querySelector('#dcs-keep-rb'),
     apply: tabPane.querySelector('#dcs-apply'),
@@ -168,6 +191,7 @@ export async function initUi() {
   });
   state.ui.apply.addEventListener('click', onApplyClick);
   state.ui.gap.addEventListener('change', refreshStatus);
+  state.ui.sideGap.addEventListener('change', refreshStatus);
   state.ui.widenOnly.addEventListener('change', refreshStatus);
   state.ui.mode.addEventListener('change', refreshStatus);
 

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         WME Dual Carriageway Spacer
 // @namespace    wme.dual.carriageway.spacer
-// @version      1.13.03
-// @description  Sidebar tool: pushes the two carriageways of a dual road apart (or together) until the gap between them is exactly N metres (default 16), moving every connected road along with them.
+// @version      1.14.00
+// @description  Sidebar tool: adjusts the gap between two carriageways or independently spaces four parallel roads, moving connected roads along with them.
 // @author       Boosh
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
 // @exclude      https://www.waze.com/editor/sdk/*
@@ -54,7 +54,7 @@
       SCRIPT_ID = "wme-dual-carriageway-spacer";
       SCRIPT_NAME = "WME Dual Carriageway Spacer";
       STORAGE_KEY = "WME_DCSpacer";
-      DEFAULTS = { gap: 16, widenOnly: false, keepRoundabout: true };
+      DEFAULTS = { gap: 16, sideGap: 16, widenOnly: false, keepRoundabout: true };
       EARTH_RADIUS_M = 63710088e-1;
       MAX_PLAUSIBLE_GAP_M = 150;
       MIN_TARGET_M = 2;
@@ -414,9 +414,9 @@
       }
       comps.push(comp);
     }
-    if (comps.length !== 2) {
+    if (comps.length !== 2 && comps.length !== 4) {
       return {
-        error: comps.length < 2 ? "The selection forms ONE connected line: either only one carriageway is selected, or a road joining the two directions is selected too. Select both carriageways but NOT the roads joining them." : `Found ${comps.length} separate lines - select exactly two (one per direction).`
+        error: comps.length < 2 ? "The selection forms ONE connected line: either only one carriageway is selected, or a road joining the two directions is selected too. Select both carriageways but NOT the roads joining them." : `Found ${comps.length} separate lines - select exactly two carriageways or four parallel roads, without connecting roads.`
       };
     }
     const chains = [];
@@ -437,10 +437,18 @@
   function compassName(bearing) {
     return COMPASS[Math.round((bearing % 360 + 360) % 360 / 45) % 8];
   }
-  function planShift(ids, target, widenOnly, mode = "both") {
+  function planShift(ids, target, widenOnly, mode = "both", sideTarget = target) {
     const built = buildChains(ids);
     if (built.error) return built;
     const { chains } = built;
+    if (!Number.isFinite(target) || target < MIN_TARGET_M || target > MAX_TARGET_M) {
+      return { error: `Center gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.` };
+    }
+    if (chains.length === 4) {
+      if (!Number.isFinite(sideTarget) || sideTarget < MIN_TARGET_M || sideTarget > MAX_TARGET_M) {
+        return { error: `Side gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.` };
+      }
+    }
     let sumLon = 0;
     let sumLat = 0;
     let count = 0;
@@ -452,7 +460,94 @@
       }
     }
     const proj = makeProjector(sumLon / count, sumLat / count);
-    const xy = chains.map((c) => c.ll.map(proj.toXY));
+    let xy = chains.map((c) => c.ll.map(proj.toXY));
+    if (chains.length === 4) {
+      let cx = 0;
+      let cy = 0;
+      let pointCount = 0;
+      for (const line of xy) {
+        for (const point of line) {
+          cx += point[0];
+          cy += point[1];
+          pointCount++;
+        }
+      }
+      cx /= pointCount;
+      cy /= pointCount;
+      let xx = 0;
+      let yy = 0;
+      let xyCov = 0;
+      for (const line of xy) {
+        for (const point of line) {
+          const dx = point[0] - cx;
+          const dy = point[1] - cy;
+          xx += dx * dx;
+          yy += dy * dy;
+          xyCov += dx * dy;
+        }
+      }
+      const axisAngle = 0.5 * Math.atan2(2 * xyCov, xx - yy);
+      const lateral = [-Math.sin(axisAngle), Math.cos(axisAngle)];
+      const lateralPositions = xy.map((line) => {
+        const mean = line.reduce((sum2, point) => sum2 + point[0] * lateral[0] + point[1] * lateral[1], 0) / line.length;
+        return mean;
+      });
+      const order = [0, 1, 2, 3].sort((a, b) => lateralPositions[a] - lateralPositions[b]);
+      xy = order.map((idx) => xy[idx]);
+      const orderedChains = order.map((idx) => chains[idx]);
+      const intervals = [];
+      for (let i = 0; i < 3; i++) {
+        const a = measureChain(xy[i], xy[i + 1]);
+        const b = measureChain(xy[i + 1], xy[i]);
+        if (!a || !b) return { error: "Could not determine the order or spacing of the four roads; make sure they are parallel and do not overlap." };
+        const gaps2 = a.concat(b).map((row) => row.gap);
+        const sum2 = gaps2.reduce((total, gap) => total + gap, 0);
+        const min2 = Math.min(...gaps2);
+        const max2 = Math.max(...gaps2);
+        intervals.push({ min: min2, max: max2, avg: sum2 / gaps2.length });
+      }
+      for (const gap of intervals) {
+        if (gap.avg > MAX_PLAUSIBLE_GAP_M) {
+          return { error: `Adjacent selected roads are ${gap.avg.toFixed(0)} m apart on average - that does not look like a set of parallel carriageways.` };
+        }
+      }
+      const changes = intervals.map((gap, i) => {
+        const desired = i === 1 ? target : sideTarget;
+        const delta = desired - gap.avg;
+        return widenOnly && delta < 0 ? 0 : delta;
+      });
+      const offsets = [0];
+      for (const change of changes) offsets.push(offsets[offsets.length - 1] + change);
+      const meanOffset = offsets.reduce((sum2, offset) => sum2 + offset, 0) / offsets.length;
+      for (let i = 0; i < offsets.length; i++) offsets[i] -= meanOffset;
+      const newLL2 = xy.map((line, chainIndex) => {
+        const shifted = line.map((point, pointIndex) => {
+          const tangent = tangentAt(line, pointIndex);
+          let normal = [-tangent[1], tangent[0]];
+          if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) normal = [-normal[0], -normal[1]];
+          return proj.toLL([
+            point[0] + normal[0] * offsets[chainIndex],
+            point[1] + normal[1] * offsets[chainIndex]
+          ]);
+        });
+        return shifted;
+      });
+      return {
+        chains: orderedChains,
+        proj,
+        stats: {
+          min: Math.min(...intervals.map((gap) => gap.min)),
+          max: Math.max(...intervals.map((gap) => gap.max)),
+          avg: intervals[1].avg
+        },
+        intervals,
+        newLL: newLL2,
+        sides: null,
+        weights: null,
+        mode: "both",
+        chainCount: 4
+      };
+    }
     const rows = [measureChain(xy[0], xy[1]), measureChain(xy[1], xy[0])];
     if (!rows[0] || !rows[1]) {
       return { error: "Could not tell which side each carriageway is on (do the two lines overlap?)." };
@@ -491,7 +586,7 @@
     const weights = chosen === "both" ? [0.5, 0.5] : [0, 0];
     if (chosen !== "both") weights[sides[chosen].idx] = 1;
     const newLL = xy.map((p, i) => weights[i] === 0 ? null : shiftedXY(p, rows[i], target, widenOnly, weights[i]).map(proj.toLL));
-    return { chains, proj, stats, newLL, sides, weights, mode: chosen };
+    return { chains, proj, stats, newLL, sides, weights, mode: chosen, chainCount: 2 };
   }
   function fail(message) {
     return { ok: false, message };
@@ -693,15 +788,18 @@
     }
     throw new Error(`Permanent hazard ${move.id} has no SDK or legacy mutation interface.`);
   }
-  function runShift(ids, target, widenOnly, keepRoundabout = true, mode = "both") {
+  function runShift(ids, target, widenOnly, keepRoundabout = true, mode = "both", sideTarget = target) {
     if (!Number.isFinite(target) || target < MIN_TARGET_M || target > MAX_TARGET_M) {
       return fail(`Target gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
     }
     if (editingFlag("isEditingAllowed") === false) return fail("Editing is not allowed right now (login, area or save mode).");
     if (editingFlag("isPracticeModeOn") === true) return fail("Not available in practice mode.");
     if (editingFlag("isSnapshotModeOn") === true) return fail("Not available in snapshot mode.");
-    const plan = planShift(ids, target, widenOnly, mode);
+    const plan = planShift(ids, target, widenOnly, mode, sideTarget);
     if (plan.error) return fail(plan.error);
+    if (plan.chainCount === 4 && (!Number.isFinite(sideTarget) || sideTarget < MIN_TARGET_M || sideTarget > MAX_TARGET_M)) {
+      return fail(`Side gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
+    }
     const selected = new Set(ids);
     const fixedNodes = /* @__PURE__ */ new Set();
     if (keepRoundabout) {
@@ -832,7 +930,7 @@
       if (id == null) continue;
       hazardMoves.push({ hazard, id, geometry: translated, isSchoolZone });
     }
-    const description = `Set carriageway gap to ${target} m`;
+    const description = plan.chainCount === 4 ? `Set four-road gaps to ${target} m center and ${sideTarget} m sides` : `Set carriageway gap to ${target} m`;
     const run = typeof state.sdk.Editing.doActions === "function" ? (fn) => state.sdk.Editing.doActions(fn, description) : (fn) => fn();
     const before = unsavedCount();
     try {
@@ -859,9 +957,10 @@
       return fail("WME did not register any change, so nothing was moved. Try again once the map settles.");
     }
     const s = plan.stats;
+    const completionMessage = plan.chainCount === 4 ? `Done: center gap ${plan.intervals[1].avg.toFixed(1)} m \u2192 ${widenOnly ? "at least " : ""}${target} m; side gaps ${plan.intervals[0].avg.toFixed(1)} / ${plan.intervals[2].avg.toFixed(1)} m \u2192 ${widenOnly ? "at least " : ""}${sideTarget} m. ` : `Done: gap was ${s.min.toFixed(1)}\u2013${s.max.toFixed(1)} m (avg ${s.avg.toFixed(1)}) \u2192 ${widenOnly ? "at least " : ""}${target} m. `;
     return {
       ok: true,
-      message: `Done: gap was ${s.min.toFixed(1)}\u2013${s.max.toFixed(1)} m (avg ${s.avg.toFixed(1)}) \u2192 ${widenOnly ? "at least " : ""}${target} m. ${nodeNew.size} nodes moved, ${ids.length} segments reshaped, ${affected.size} connected road(s) adjusted.` + (fixedNodes.size ? ` ${fixedNodes.size} roundabout connection node(s) left in place - adjust them by hand.` : "") + (plan.mode !== "both" ? ` Only the road on the ${plan.sides[plan.mode].label} side was moved; the other road was left untouched.` : "")
+      message: completionMessage + `${nodeNew.size} nodes moved, ${ids.length} segments reshaped, ${affected.size} connected road(s) adjusted.` + (fixedNodes.size ? ` ${fixedNodes.size} roundabout connection node(s) left in place - adjust them by hand.` : "") + (plan.mode !== "both" ? ` Only the road on the ${plan.sides[plan.mode].label} side was moved; the other road was left untouched.` : "")
     };
   }
   var COMPASS;
@@ -897,6 +996,7 @@
       state.lastSelectionKey = key;
       state.ui.mode.value = "both";
     }
+    state.ui.modeContainer.hidden = plan?.chainCount === 4;
     const [optBoth, optHigh, optLow] = state.ui.mode.options;
     optBoth.text = "Both roads (the change is split between them)";
     if (plan && plan.sides) {
@@ -917,10 +1017,18 @@
     const ids = currentSelectionIds();
     if (!ids.length) {
       updateModeOptions(null, ids);
-      setStatus("Select all segments of BOTH carriageways (Shift+click), without the connecting roads.", "info");
+      setStatus("Select every segment of both carriageways or all four parallel roads, without the connecting roads.", "info");
       return;
     }
-    const plan = planShift(ids, parseFloat(state.ui.gap.value) || state.settings.gap, state.ui.widenOnly.checked);
+    const parsedGap = parseFloat(state.ui.gap.value);
+    const parsedSideGap = parseFloat(state.ui.sideGap.value);
+    const plan = planShift(
+      ids,
+      Number.isFinite(parsedGap) ? parsedGap : NaN,
+      state.ui.widenOnly.checked,
+      state.ui.mode.value,
+      Number.isFinite(parsedSideGap) ? parsedSideGap : NaN
+    );
     if (plan.error) {
       updateModeOptions(null, ids);
       setStatus(plan.error, "error");
@@ -928,31 +1036,34 @@
     }
     updateModeOptions(plan, ids);
     const mode = state.ui.mode.value;
-    const moving = mode === "both" ? plan.chains : [plan.chains[plan.sides[mode].idx]];
+    const moving = plan.chainCount === 4 || mode === "both" ? plan.chains : [plan.chains[plan.sides[mode].idx]];
     const s = plan.stats;
     let rbNote = "";
     if (state.ui.keepRb.checked) {
       const rb = findRoundaboutNodes(moving, new Set(ids));
       if (rb.fixed.size) rbNote = ` ${rb.fixed.size} roundabout connection(s) will stay in place.`;
     }
-    const modeNote = mode === "both" ? "" : ` Only the road on the ${plan.sides[mode].label} side will move.`;
+    const modeNote = mode === "both" || plan.chainCount === 4 ? "" : ` Only the road on the ${plan.sides[mode].label} side will move.`;
+    const gapNote = plan.chainCount === 4 ? ` Current gaps (left to right): ${plan.intervals.map((gap) => gap.avg.toFixed(1)).join(" / ")} m; target center ${parsedGap} m and sides ${parsedSideGap} m.` : ` Current gap: min ${s.min.toFixed(1)} m \xB7 avg ${s.avg.toFixed(1)} m \xB7 max ${s.max.toFixed(1)} m.`;
     setStatus(
-      `${ids.length} segments selected. Current gap: min ${s.min.toFixed(1)} m \xB7 avg ${s.avg.toFixed(1)} m \xB7 max ${s.max.toFixed(1)} m.${modeNote}${rbNote}`,
+      `${ids.length} segments selected.${gapNote}${modeNote}${rbNote}`,
       "info"
     );
   }
   function onApplyClick() {
     const ids = currentSelectionIds();
     if (!ids.length) {
-      setStatus("Select all segments of BOTH carriageways first.", "error");
+      setStatus("Select all segments of both carriageways or all four parallel roads first.", "error");
       return;
     }
     const target = parseFloat(state.ui.gap.value);
+    const sideTarget = parseFloat(state.ui.sideGap.value);
     state.settings.gap = Number.isFinite(target) ? target : state.settings.gap;
+    state.settings.sideGap = Number.isFinite(sideTarget) ? sideTarget : state.settings.sideGap;
     state.settings.widenOnly = state.ui.widenOnly.checked;
     state.settings.keepRoundabout = state.ui.keepRb.checked;
     saveSettings();
-    const result = runShift(ids, target, state.settings.widenOnly, state.settings.keepRoundabout, state.ui.mode.value);
+    const result = runShift(ids, target, state.settings.widenOnly, state.settings.keepRoundabout, state.ui.mode.value, sideTarget);
     setStatus(result.message, result.ok ? "ok" : "error");
     log2(result.message);
   }
@@ -973,15 +1084,20 @@
       <div style="padding:8px 10px;">
         <h4 style="margin:0 0 8px 0;">Dual Carriageway Spacer</h4>
         <p style="margin:0 0 8px 0;font-size:12px;color:#555;">
-          Select every segment of both directions of the road, then press the button. Both sides are pushed apart
-          (perpendicular to the road) until the gap equals the value below. Connected roads follow.
+          Select every segment of both carriageways, or all four parallel roads. For four roads, the center field
+          controls the gap between the middle pair and the side field controls both outer gaps. Connected roads follow.
         </p>
         <div style="margin-bottom:6px;">
-          <label for="dcs-gap" style="font-weight:bold;">Gap between carriageways (m)</label><br>
+          <label for="dcs-gap" style="font-weight:bold;">Center gap (m)</label><br>
           <input id="dcs-gap" type="number" min="${MIN_TARGET_M}" max="${MAX_TARGET_M}" step="0.5"
                  style="width:80px;padding:2px 4px;" value="${state.settings.gap}">
         </div>
         <div style="margin-bottom:6px;">
+          <label for="dcs-side-gap" style="font-weight:bold;">Side gaps (m)</label><br>
+          <input id="dcs-side-gap" type="number" min="${MIN_TARGET_M}" max="${MAX_TARGET_M}" step="0.5"
+                 style="width:80px;padding:2px 4px;" value="${state.settings.sideGap}">
+        </div>
+        <div id="dcs-mode-container" style="margin-bottom:6px;">
           <label for="dcs-mode" style="font-weight:bold;">Which road moves</label><br>
           <select id="dcs-mode" style="max-width:100%;padding:2px 4px;">
             <option value="both">Both roads (the change is split between them)</option>
@@ -999,7 +1115,9 @@
     await W.userscripts.waitForElementConnected(tabPane);
     state.ui = {
       gap: tabPane.querySelector("#dcs-gap"),
+      sideGap: tabPane.querySelector("#dcs-side-gap"),
       mode: tabPane.querySelector("#dcs-mode"),
+      modeContainer: tabPane.querySelector("#dcs-mode-container"),
       widenOnly: tabPane.querySelector("#dcs-widen-only"),
       keepRb: tabPane.querySelector("#dcs-keep-rb"),
       apply: tabPane.querySelector("#dcs-apply"),
@@ -1014,6 +1132,7 @@
     });
     state.ui.apply.addEventListener("click", onApplyClick);
     state.ui.gap.addEventListener("change", refreshStatus);
+    state.ui.sideGap.addEventListener("change", refreshStatus);
     state.ui.widenOnly.addEventListener("change", refreshStatus);
     state.ui.mode.addEventListener("change", refreshStatus);
     state.sdk.Events.on({

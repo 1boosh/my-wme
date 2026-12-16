@@ -2,7 +2,7 @@
  * Selected-segment chain construction.
  *
  * What it does: Validates selected segments, builds connected components, and
- * orders exactly two continuous carriageways into polylines with node indexes.
+ * orders two or four continuous parallel roads into polylines with node indexes.
  * Why it exists: Planning and mutation need a deterministic chain representation.
  * What problem it solves: Rejects loops, branches, gaps, and incorrect selection
  * shapes before any WME mutation is dispatched.
@@ -103,12 +103,12 @@ export function buildChains(ids) {
     comps.push(comp);
   }
 
-  if (comps.length !== 2) {
+  if (comps.length !== 2 && comps.length !== 4) {
     return {
       error:
         comps.length < 2
           ? 'The selection forms ONE connected line: either only one carriageway is selected, or a road joining the two directions is selected too. Select both carriageways but NOT the roads joining them.'
-          : `Found ${comps.length} separate lines - select exactly two (one per direction).`,
+          : `Found ${comps.length} separate lines - select exactly two carriageways or four parallel roads, without connecting roads.`,
     };
   }
 
