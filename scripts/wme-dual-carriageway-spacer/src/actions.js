@@ -579,9 +579,6 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
     resolvedNodes.set(nid, coordinates);
   }
 
-  const chainNodeIds = new Set();
-  for (const chain of plan.chains) for (const nid of chain.nodeIdx.keys()) chainNodeIds.add(nid);
-
   const affected = new Map();
   for (const nid of nodeNew.keys()) {
     for (const sid of connectedSegmentIds(nid)) {
@@ -626,10 +623,32 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
     const fromNew = nodeNew.get(seg.fromNodeId);
     const toNew = nodeNew.get(seg.toNodeId);
 
-    if ((fromNew || toNew) && chainNodeIds.has(seg.fromNodeId) && chainNodeIds.has(seg.toNodeId)) {
-      const dF = fromNew ? [fromNew[0] - orig[0][0], fromNew[1] - orig[0][1]] : [0, 0];
-      const dT = toNew ? [toNew[0] - orig[last][0], toNew[1] - orig[last][1]] : [0, 0];
+    // What it does: Tapers every connected-segment displacement from a moved node toward a fixed endpoint.
+    // Why it exists: A merged or crossing road may share only one chain node, so moving only that
+    // endpoint creates a sharp bend and leaves the rest of the road following no valid local direction.
+    // What problem it solves: Prevents an unselected road from rotating or skewing at the southeast
+    // merge endpoint while keeping its fixed node and longitudinal route stable.
+    if (fromNew || toNew) {
       const xy = orig.map(plan.proj.toXY);
+      // What it does: Removes longitudinal node drift before tapering unselected segment shape points.
+      // Why it exists: merge-node movement may contain a tangent component that is not desired along
+      // the entire connected road.
+      // What problem it solves: Only lateral displacement is blended into the original polyline,
+      // while endpoints still receive the exact resolved WME node coordinate.
+      const tangentF = tangentAt(xy, 0);
+      const normalF = [-tangentF[1], tangentF[0]];
+      const tangentT = tangentAt(xy, last);
+      const normalT = [-tangentT[1], tangentT[0]];
+      const dFxy = fromNew
+        ? [plan.proj.toXY(fromNew)[0] - xy[0][0], plan.proj.toXY(fromNew)[1] - xy[0][1]]
+        : [0, 0];
+      const dTxy = toNew
+        ? [plan.proj.toXY(toNew)[0] - xy[last][0], plan.proj.toXY(toNew)[1] - xy[last][1]]
+        : [0, 0];
+      const fromLateral = (dFxy[0] * normalF[0] + dFxy[1] * normalF[1]);
+      const toLateral = (dTxy[0] * normalT[0] + dTxy[1] * normalT[1]);
+      const lateralDFxy = [normalF[0] * fromLateral, normalF[1] * fromLateral];
+      const lateralDTxy = [normalT[0] * toLateral, normalT[1] * toLateral];
       const cum = [0];
       for (let i = 1; i <= last; i++) {
         cum[i] = cum[i - 1] + Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]);
@@ -637,7 +656,11 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
       const total = cum[last] > 0 ? cum[last] : 1;
       for (let i = 1; i < last; i++) {
         const f = cum[i] / total;
-        coords[i] = [orig[i][0] + dF[0] * (1 - f) + dT[0] * f, orig[i][1] + dF[1] * (1 - f) + dT[1] * f];
+        const movedXY = [
+          xy[i][0] + lateralDFxy[0] * (1 - f) + lateralDTxy[0] * f,
+          xy[i][1] + lateralDFxy[1] * (1 - f) + lateralDTxy[1] * f,
+        ];
+        coords[i] = plan.proj.toLL(movedXY);
       }
       if (fromNew) coords[0] = fromNew.slice();
       if (toNew) coords[last] = toNew.slice();

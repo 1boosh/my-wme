@@ -354,9 +354,11 @@
       const len2 = dx * dx + dy * dy;
       let t = len2 > 0 ? ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2 : 0;
       if (extrapolateEnds) {
-        const minT = i === 0 ? -Infinity : 0;
-        const maxT = i === poly.length - 2 ? Infinity : 1;
-        t = Math.max(minT, Math.min(maxT, t));
+        const firstSegment = i === 0;
+        const lastSegment = i === poly.length - 2;
+        if (!(firstSegment && t < 0 || lastSegment && t > 1)) {
+          t = Math.max(0, Math.min(1, t));
+        }
       } else {
         t = Math.max(0, Math.min(1, t));
       }
@@ -1019,8 +1021,6 @@
       }
       resolvedNodes.set(nid, coordinates);
     }
-    const chainNodeIds = /* @__PURE__ */ new Set();
-    for (const chain of plan.chains) for (const nid of chain.nodeIdx.keys()) chainNodeIds.add(nid);
     const affected = /* @__PURE__ */ new Map();
     for (const nid of nodeNew.keys()) {
       for (const sid of connectedSegmentIds(nid)) {
@@ -1059,10 +1059,18 @@
       const last = coords.length - 1;
       const fromNew = nodeNew.get(seg.fromNodeId);
       const toNew = nodeNew.get(seg.toNodeId);
-      if ((fromNew || toNew) && chainNodeIds.has(seg.fromNodeId) && chainNodeIds.has(seg.toNodeId)) {
-        const dF = fromNew ? [fromNew[0] - orig[0][0], fromNew[1] - orig[0][1]] : [0, 0];
-        const dT = toNew ? [toNew[0] - orig[last][0], toNew[1] - orig[last][1]] : [0, 0];
+      if (fromNew || toNew) {
         const xy = orig.map(plan.proj.toXY);
+        const tangentF = tangentAt(xy, 0);
+        const normalF = [-tangentF[1], tangentF[0]];
+        const tangentT = tangentAt(xy, last);
+        const normalT = [-tangentT[1], tangentT[0]];
+        const dFxy = fromNew ? [plan.proj.toXY(fromNew)[0] - xy[0][0], plan.proj.toXY(fromNew)[1] - xy[0][1]] : [0, 0];
+        const dTxy = toNew ? [plan.proj.toXY(toNew)[0] - xy[last][0], plan.proj.toXY(toNew)[1] - xy[last][1]] : [0, 0];
+        const fromLateral = dFxy[0] * normalF[0] + dFxy[1] * normalF[1];
+        const toLateral = dTxy[0] * normalT[0] + dTxy[1] * normalT[1];
+        const lateralDFxy = [normalF[0] * fromLateral, normalF[1] * fromLateral];
+        const lateralDTxy = [normalT[0] * toLateral, normalT[1] * toLateral];
         const cum = [0];
         for (let i = 1; i <= last; i++) {
           cum[i] = cum[i - 1] + Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]);
@@ -1070,7 +1078,11 @@
         const total = cum[last] > 0 ? cum[last] : 1;
         for (let i = 1; i < last; i++) {
           const f = cum[i] / total;
-          coords[i] = [orig[i][0] + dF[0] * (1 - f) + dT[0] * f, orig[i][1] + dF[1] * (1 - f) + dT[1] * f];
+          const movedXY = [
+            xy[i][0] + lateralDFxy[0] * (1 - f) + lateralDTxy[0] * f,
+            xy[i][1] + lateralDFxy[1] * (1 - f) + lateralDTxy[1] * f
+          ];
+          coords[i] = plan.proj.toLL(movedXY);
         }
         if (fromNew) coords[0] = fromNew.slice();
         if (toNew) coords[last] = toNew.slice();

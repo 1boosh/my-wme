@@ -108,9 +108,11 @@ export function projectOntoPolyline(point, poly, extrapolateEnds = false) {
     const len2 = dx * dx + dy * dy;
     let t = len2 > 0 ? ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2 : 0;
     if (extrapolateEnds) {
-      const minT = i === 0 ? -Infinity : 0;
-      const maxT = i === poly.length - 2 ? Infinity : 1;
-      t = Math.max(minT, Math.min(maxT, t));
+      const firstSegment = i === 0;
+      const lastSegment = i === poly.length - 2;
+      if (!((firstSegment && t < 0) || (lastSegment && t > 1))) {
+        t = Math.max(0, Math.min(1, t));
+      }
     } else {
       t = Math.max(0, Math.min(1, t));
     }
