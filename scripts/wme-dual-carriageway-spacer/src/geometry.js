@@ -86,11 +86,11 @@ export function resamplePolyline(poly, count = 256) {
   return result;
 }
 
-// What it does: Finds the nearest point and normalized perpendicular normal on a reference polyline.
-// Why it exists: It gives every carriageway vertex one stable cross-road projection and normal.
-// What problem it solves: Replaces independent road-local normals and cumulative four-road offsets
-// with one common reference geometry.
-export function projectOntoPolyline(point, poly) {
+// What it does: Finds the nearest point and perpendicular normal on a reference polyline.
+// Why it exists: Manual centerlines need stable projections, including optional endpoint-ray extension.
+// What problem it solves: Prevents road vertices beyond a hand-drawn reference from collapsing to
+// its clamped endpoint while keeping ordinary projections clamped by default.
+export function projectOntoPolyline(point, poly, extrapolateEnds = false) {
   if (!Array.isArray(poly) || poly.length === 0) return null;
   if (poly.length === 1) return { point: poly[0].slice(), normal: [1, 0], segmentIndex: 0, segmentT: 0, d2: (point[0] - poly[0][0]) ** 2 + (point[1] - poly[0][1]) ** 2 };
   let bestD2 = Infinity;
@@ -106,7 +106,14 @@ export function projectOntoPolyline(point, poly) {
     const dx = bx - ax;
     const dy = by - ay;
     const len2 = dx * dx + dy * dy;
-    const t = len2 > 0 ? Math.max(0, Math.min(1, ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2)) : 0;
+    let t = len2 > 0 ? ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2 : 0;
+    if (extrapolateEnds) {
+      const minT = i === 0 ? -Infinity : 0;
+      const maxT = i === poly.length - 2 ? Infinity : 1;
+      t = Math.max(minT, Math.min(maxT, t));
+    } else {
+      t = Math.max(0, Math.min(1, t));
+    }
     const qx = ax + dx * t;
     const qy = ay + dy * t;
     const d2 = (point[0] - qx) ** 2 + (point[1] - qy) ** 2;

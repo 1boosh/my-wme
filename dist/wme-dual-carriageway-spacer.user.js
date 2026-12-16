@@ -336,7 +336,7 @@
     }
     return result;
   }
-  function projectOntoPolyline(point, poly) {
+  function projectOntoPolyline(point, poly, extrapolateEnds = false) {
     if (!Array.isArray(poly) || poly.length === 0) return null;
     if (poly.length === 1) return { point: poly[0].slice(), normal: [1, 0], segmentIndex: 0, segmentT: 0, d2: (point[0] - poly[0][0]) ** 2 + (point[1] - poly[0][1]) ** 2 };
     let bestD2 = Infinity;
@@ -352,7 +352,14 @@
       const dx = bx - ax;
       const dy = by - ay;
       const len2 = dx * dx + dy * dy;
-      const t = len2 > 0 ? Math.max(0, Math.min(1, ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2)) : 0;
+      let t = len2 > 0 ? ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2 : 0;
+      if (extrapolateEnds) {
+        const minT = i === 0 ? -Infinity : 0;
+        const maxT = i === poly.length - 2 ? Infinity : 1;
+        t = Math.max(minT, Math.min(maxT, t));
+      } else {
+        t = Math.max(0, Math.min(1, t));
+      }
       const qx = ax + dx * t;
       const qy = ay + dy * t;
       const d2 = (point[0] - qx) ** 2 + (point[1] - qy) ** 2;
@@ -660,68 +667,51 @@
           return { error: `Adjacent selected roads are ${gap.avg.toFixed(0)} m apart on average - that does not look like a set of parallel carriageways.` };
         }
       }
-      let reference;
+      let newLL2;
       if (manualCenterlineLL && manualCenterlineLL.length >= 2) {
-        reference = resamplePolyline(manualCenterlineLL.map(proj.toXY), 256);
-      } else {
-        const middleLeft = resamplePolyline(xy[1], 256);
-        let middleRightRaw = xy[2];
-        const directDistance = Math.hypot(xy[1][0][0] - middleRightRaw[0][0], xy[1][0][1] - middleRightRaw[0][1]) + Math.hypot(
-          xy[1][xy[1].length - 1][0] - middleRightRaw[middleRightRaw.length - 1][0],
-          xy[1][xy[1].length - 1][1] - middleRightRaw[middleRightRaw.length - 1][1]
-        );
-        const reversedDistance = Math.hypot(xy[1][0][0] - middleRightRaw[middleRightRaw.length - 1][0], xy[1][0][1] - middleRightRaw[middleRightRaw.length - 1][1]) + Math.hypot(
-          xy[1][xy[1].length - 1][0] - middleRightRaw[0][0],
-          xy[1][xy[1].length - 1][1] - middleRightRaw[0][1]
-        );
-        if (reversedDistance < directDistance) middleRightRaw = middleRightRaw.slice().reverse();
-        const middleRight = resamplePolyline(middleRightRaw, 256);
-        reference = middleLeft.map((point, i) => [
-          (point[0] + middleRight[i][0]) / 2,
-          (point[1] + middleRight[i][1]) / 2
-        ]);
-      }
-      if (reference.length < 2) {
-        return { error: "The reference centerline is too short. Draw at least two points or use automatic centerline mode." };
-      }
-      const newLL2 = xy.map((line, chainIndex) => line.map((point) => {
-        const projected = projectOntoPolyline(point, reference);
-        let normal = projected.normal.slice();
-        if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
-          normal = [-normal[0], -normal[1]];
-        }
-        const isLeft = chainIndex < 2;
-        const innerDistance = target / 2;
-        const targetDistance = chainIndex === 0 || chainIndex === 3 ? innerDistance + sideTarget : innerDistance;
-        const desiredSigned = (isLeft ? -1 : 1) * targetDistance;
-        let finalSigned = desiredSigned;
-        if (widenOnly) {
-          const currentSigned = (point[0] - projected.point[0]) * normal[0] + (point[1] - projected.point[1]) * normal[1];
-          const currentMagnitude = Math.abs(currentSigned);
-          if (chainIndex === 1 || chainIndex === 2) {
-            finalSigned = (isLeft ? -1 : 1) * Math.max(innerDistance, currentMagnitude);
-          } else {
-            const innerLine = chainIndex === 0 ? xy[1] : xy[2];
-            const innerPoint = closestPointOnPolyline(point, innerLine);
-            const innerProjected = projectOntoPolyline(innerPoint, reference);
-            let innerNormal = innerProjected.normal.slice();
-            if (innerNormal[0] * lateral[0] + innerNormal[1] * lateral[1] < 0) {
-              innerNormal = [-innerNormal[0], -innerNormal[1]];
-            }
-            const innerCurrentSigned = (innerPoint[0] - innerProjected.point[0]) * innerNormal[0] + (innerPoint[1] - innerProjected.point[1]) * innerNormal[1];
-            const innerFinalMagnitude = Math.max(innerDistance, Math.abs(innerCurrentSigned));
-            const outerFinalMagnitude = innerFinalMagnitude + Math.max(
-              sideTarget,
-              Math.abs(currentMagnitude - Math.abs(innerCurrentSigned))
-            );
-            finalSigned = (isLeft ? -1 : 1) * outerFinalMagnitude;
+        const reference = resamplePolyline(manualCenterlineLL.map(proj.toXY), 256);
+        newLL2 = xy.map((line, chainIndex) => line.map((point) => {
+          const projected = projectOntoPolyline(point, reference, true);
+          let normal = projected.normal.slice();
+          if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
+            normal = [-normal[0], -normal[1]];
           }
-        }
-        return proj.toLL([
-          projected.point[0] + normal[0] * finalSigned,
-          projected.point[1] + normal[1] * finalSigned
-        ]);
-      }));
+          const isLeft = chainIndex < 2;
+          const innerDistance = target / 2;
+          const targetDistance = chainIndex === 0 || chainIndex === 3 ? innerDistance + sideTarget : innerDistance;
+          let finalDistance = targetDistance;
+          if (widenOnly) {
+            const currentSigned = (point[0] - projected.point[0]) * normal[0] + (point[1] - projected.point[1]) * normal[1];
+            finalDistance = Math.max(targetDistance, Math.abs(currentSigned));
+          }
+          const signedDistance = (isLeft ? -1 : 1) * finalDistance;
+          return proj.toLL([
+            projected.point[0] + normal[0] * signedDistance,
+            projected.point[1] + normal[1] * signedDistance
+          ]);
+        }));
+      } else {
+        const changes = intervals.map((gap, i) => {
+          const desired = i === 1 ? target : sideTarget;
+          const delta = desired - gap.avg;
+          return widenOnly && delta < 0 ? 0 : delta;
+        });
+        const offsets = [0];
+        for (const change of changes) offsets.push(offsets[offsets.length - 1] + change);
+        const meanOffset = offsets.reduce((sum2, offset) => sum2 + offset, 0) / offsets.length;
+        for (let i = 0; i < offsets.length; i++) offsets[i] -= meanOffset;
+        newLL2 = xy.map((line, chainIndex) => line.map((point, pointIndex) => {
+          const tangent = tangentAt(line, pointIndex);
+          let normal = [-tangent[1], tangent[0]];
+          if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
+            normal = [-normal[0], -normal[1]];
+          }
+          return proj.toLL([
+            point[0] + normal[0] * offsets[chainIndex],
+            point[1] + normal[1] * offsets[chainIndex]
+          ]);
+        }));
+      }
       return {
         chains: orderedChains,
         proj,
@@ -993,7 +983,6 @@
     }
     const selected = new Set(ids);
     const fixedNodes = /* @__PURE__ */ new Set();
-    for (const nid of plan.mergeNodes || []) fixedNodes.add(nid);
     if (keepRoundabout) {
       const rb = findRoundaboutNodes(plan.chains.filter((c, ci) => plan.newLL[ci]), selected);
       if (rb.missing !== null) {
