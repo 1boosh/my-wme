@@ -9,7 +9,7 @@
  * changing the existing planar approximation or offset math.
  */
 
-import { EARTH_RADIUS_M } from './config.js';
+import { EARTH_RADIUS_M, LINE_BLEND_M, LINE_REACH_M } from './config.js';
 
 export function makeProjector(lon0, lat0) {
   const rad = Math.PI / 180;
@@ -54,36 +54,6 @@ export function closestPointOnPolyline(p, poly) {
     }
   }
   return best;
-}
-
-// What it does: Resamples a polyline by cumulative distance for stable point matching.
-// Why it exists: Four carriageways commonly have different vertex counts and segment lengths.
-// What problem it solves: Prevents midpoint centerlines and curved-road offsets from depending
-// on unequal WME vertex spacing.
-export function resamplePolyline(poly, count = 256) {
-  if (!Array.isArray(poly) || poly.length === 0) return [];
-  if (poly.length === 1) return poly.map((point) => point.slice());
-  const lengths = [0];
-  for (let i = 1; i < poly.length; i++) {
-    lengths[i] = lengths[i - 1] + Math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1]);
-  }
-  const total = lengths[lengths.length - 1];
-  if (!(total > 0)) return poly.map((point) => point.slice());
-  const result = [];
-  const samples = Math.max(2, count);
-  for (let i = 0; i < samples; i++) {
-    const target = (total * i) / (samples - 1);
-    let segment = 1;
-    while (segment < lengths.length && target > lengths[segment]) segment++;
-    segment = Math.min(segment, poly.length - 1);
-    const segmentLength = lengths[segment] - lengths[segment - 1];
-    const t = segmentLength > 0 ? (target - lengths[segment - 1]) / segmentLength : 0;
-    result.push([
-      poly[segment - 1][0] + (poly[segment][0] - poly[segment - 1][0]) * t,
-      poly[segment - 1][1] + (poly[segment][1] - poly[segment - 1][1]) * t,
-    ]);
-  }
-  return result;
 }
 
 // What it does: Finds the nearest point and perpendicular normal on a reference polyline.
@@ -135,6 +105,135 @@ export function projectOntoPolyline(point, poly, extrapolateEnds = false) {
     segmentT: bestSegmentT,
     d2: bestD2,
   };
+}
+
+function makeLineReference(line) {
+  const points = line.filter((p, i) => i === 0 || Math.hypot(p[0] - line[i - 1][0], p[1] - line[i - 1][1]) > 0.1);
+  if (points.length < 2) return null;
+  const stations = [0];
+  for (let i = 1; i < points.length; i++) {
+    stations[i] = stations[i - 1] + Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+  }
+  return { points, stations, length: stations[stations.length - 1] };
+}
+
+// Where a point sits relative to the drawn line: distance along it (s, may fall
+// before 0 or past the end) and signed distance to its side.
+function locateOnLine(point, ref) {
+  const hit = projectOntoPolyline(point, ref.points, true);
+  const i = hit.segmentIndex;
+  const s = ref.stations[i] + hit.segmentT * (ref.stations[i + 1] - ref.stations[i]);
+  const signed = (point[0] - hit.point[0]) * hit.normal[0] + (point[1] - hit.point[1]) * hit.normal[1];
+  return { s, signed, foot: hit.point, normal: hit.normal };
+}
+
+// 1 inside the drawn stretch, fading to 0 LINE_BLEND_M past either end.
+function lineWeight(hit, ref, reach) {
+  if (Math.abs(hit.signed) > reach) return 0;
+  const overshoot = Math.max(0, -hit.s, hit.s - ref.length);
+  if (overshoot >= LINE_BLEND_M) return 0;
+  const t = 1 - overshoot / LINE_BLEND_M;
+  return t * t * (3 - 2 * t);
+}
+
+// Adds geometry points where the roads need them to follow the drawn line:
+// at its vertices and along the fade zones at both ends.
+function densifyChain(chain, ref, proj, reach) {
+  const stations = [...ref.stations];
+  for (const f of [1 / 3, 2 / 3, 1]) stations.push(-LINE_BLEND_M * f, ref.length + LINE_BLEND_M * f);
+  const xy = chain.ll.map(proj.toXY);
+  const hits = xy.map((p) => locateOnLine(p, ref));
+  const ll = [chain.ll[0]];
+  const added = [false];
+  const newIndex = [0];
+  for (let i = 1; i < xy.length; i++) {
+    const a = xy[i - 1];
+    const b = xy[i];
+    const sa = hits[i - 1].s;
+    const sb = hits[i].s;
+    const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const near = Math.min(Math.abs(hits[i - 1].signed), Math.abs(hits[i].signed)) <= reach;
+    if (near && length > 3 && Math.abs(sb - sa) > 1e-6) {
+      const cuts = stations.map((s) => (s - sa) / (sb - sa))
+        .filter((t) => t * length > 1.5 && (1 - t) * length > 1.5)
+        .sort((x, y) => x - y);
+      let previous = 0;
+      for (const t of cuts) {
+        if ((t - previous) * length <= 1.5) continue;
+        previous = t;
+        ll.push(proj.toLL([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]));
+        added.push(true);
+      }
+    }
+    newIndex[i] = ll.length;
+    ll.push(chain.ll[i]);
+    added.push(false);
+  }
+  return {
+    order: chain.order.map((entry) => ({ ...entry, start: newIndex[entry.start], end: newIndex[entry.end] })),
+    ll,
+    nodeIdx: new Map([...chain.nodeIdx].map(([nid, index]) => [nid, newIndex[index]])),
+    added,
+  };
+}
+
+// Removes the added points that ended up on a straight run anyway.
+function pruneAddedPoints(chain, newLL, proj) {
+  const xy = newLL.map(proj.toXY);
+  const keep = [0];
+  for (let i = 1; i < xy.length - 1; i++) {
+    if (chain.added[i]) {
+      const a = xy[keep[keep.length - 1]];
+      const b = xy[i + 1];
+      const q = closestPointOnPolyline(xy[i], [a, b]);
+      if (Math.hypot(xy[i][0] - q[0], xy[i][1] - q[1]) < 0.3) continue;
+    }
+    keep.push(i);
+  }
+  keep.push(xy.length - 1);
+  const newIndex = new Map(keep.map((old, index) => [old, index]));
+  return {
+    chain: {
+      order: chain.order.map((entry) => ({ ...entry, start: newIndex.get(entry.start), end: newIndex.get(entry.end) })),
+      ll: keep.map((i) => chain.ll[i]),
+      nodeIdx: new Map([...chain.nodeIdx].map(([nid, index]) => [nid, newIndex.get(index)])),
+    },
+    newLL: keep.map((i) => newLL[i]),
+  };
+}
+
+// Pulls the roads in a plan onto the drawn centerline. The parts of the roads
+// the line does not reach keep the automatic (midpoint) result.
+export function alignToDrawnLine(plan, lineLL, target, sideTarget, widenOnly) {
+  const { proj } = plan;
+  const ref = makeLineReference(lineLL.map(proj.toXY));
+  if (!ref) return null;
+  const offsets = plan.chainCount === 4
+    ? [target / 2 + sideTarget, target / 2, target / 2, target / 2 + sideTarget]
+    : [target / 2, target / 2];
+  const reach = Math.max(...offsets) + LINE_REACH_M;
+  const dense = plan.chains.map((chain) => densifyChain(chain, ref, proj, reach));
+  const hits = dense.map((chain) => chain.ll.map((ll) => locateOnLine(proj.toXY(ll), ref)));
+  const covered = hits.map((list) => list.filter((h) => h.s >= 0 && h.s <= ref.length && Math.abs(h.signed) <= reach));
+  if (covered.some((list) => !list.length)) return null;
+  const meanSide = covered.map((list) => list.reduce((sum, h) => sum + h.signed, 0) / list.length);
+  // Chains are ordered across the road set, so the first and last tell which way the line was drawn.
+  const forward = meanSide[meanSide.length - 1] >= meanSide[0] ? 1 : -1;
+  const sides = plan.chainCount === 4 ? [-forward, -forward, forward, forward] : [-forward, forward];
+  const auto = plan.automatic(dense.map((chain) => chain.ll.map(proj.toXY)));
+  const moved = dense.map((chain, ci) => chain.ll.map((ll, i) => {
+    const hit = hits[ci][i];
+    const weight = lineWeight(hit, ref, reach);
+    if (weight === 0) return auto[ci][i];
+    const side = sides[ci];
+    let distance = offsets[ci];
+    if (widenOnly) distance = Math.max(distance, side * hit.signed);
+    const onLine = [hit.foot[0] + hit.normal[0] * side * distance, hit.foot[1] + hit.normal[1] * side * distance];
+    const base = proj.toXY(auto[ci][i]);
+    return proj.toLL([base[0] + (onLine[0] - base[0]) * weight, base[1] + (onLine[1] - base[1]) * weight]);
+  }));
+  const pruned = dense.map((chain, ci) => pruneAddedPoints(chain, moved[ci], proj));
+  return { ...plan, chains: pruned.map((p) => p.chain), newLL: pruned.map((p) => p.newLL), usedLine: true };
 }
 
 // What it does: Measures each local-road vertex's positive lateral gap to the opposite chain.

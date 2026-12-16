@@ -10,11 +10,10 @@
 
 import { DEFAULTS, MAX_PLAUSIBLE_GAP_M, MAX_TARGET_M, MIN_TARGET_M, SCRIPT_NAME, state } from './config.js';
 import {
+  alignToDrawnLine,
   closestPointOnPolyline,
   makeProjector,
   measureChain,
-  projectOntoPolyline,
-  resamplePolyline,
   shiftedXY,
   tangentAt,
 } from './geometry.js';
@@ -65,10 +64,6 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
   const proj = makeProjector(sumLon / count, sumLat / count);
   let xy = chains.map((c) => c.ll.map(proj.toXY));
 
-  // What it does: Orders four selected roads across their shared lateral axis and plans
-  // independent offsets for the middle and two outer gaps.
-  // Why it exists: Four parallel roads have three adjacent gaps rather than one opposing pair.
-  // What problem it solves: Prevents applying a single two-carriageway target to every interval.
   if (chains.length === 4) {
     let cx = 0;
     let cy = 0;
@@ -109,9 +104,6 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
       const a = measureChain(xy[i], xy[i + 1]);
       const b = measureChain(xy[i + 1], xy[i]);
       if (!a || !b) return { error: 'Could not determine the order or spacing of the four roads; make sure they are parallel and do not overlap.' };
-      // What it does: Omits shared merge vertices and near-zero-distance taper vertices from gap statistics.
-      // Why it exists: A zero-gap junction must not set the target based on non-parallel merge geometry.
-      // What problem it solves: Prevents the actual parallel road section from being over-widened.
       const sharedNodes = [...orderedChains[i].nodeIdx.keys()].filter((nid) =>
         orderedChains[i + 1].nodeIdx.has(nid)
       );
@@ -141,79 +133,46 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
       }
     }
 
-    let newLL;
-    if (manualCenterlineLL && manualCenterlineLL.length >= 2) {
-      const reference = resamplePolyline(manualCenterlineLL.map(proj.toXY), 256);
-      // What it does: Projects manual-centerline points onto the end rays as well as line segments.
-      // Why it exists: A hand-drawn reference may be shorter than the selected road chains.
-      // What problem it solves: Prevents road vertices beyond the drawn endpoints collapsing onto
-      // the same clamped endpoint during a manual-centerline spacing operation.
-      newLL = xy.map((line, chainIndex) => line.map((point) => {
-        const projected = projectOntoPolyline(point, reference, true);
-        let normal = projected.normal.slice();
-        if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
-          normal = [-normal[0], -normal[1]];
-        }
-        const isLeft = chainIndex < 2;
-        const innerDistance = target / 2;
-        const targetDistance = chainIndex === 0 || chainIndex === 3
-          ? innerDistance + sideTarget
-          : innerDistance;
-        let finalDistance = targetDistance;
-        if (widenOnly) {
-          const currentSigned = (point[0] - projected.point[0]) * normal[0]
-            + (point[1] - projected.point[1]) * normal[1];
-          finalDistance = Math.max(targetDistance, Math.abs(currentSigned));
-        }
-        const signedDistance = (isLeft ? -1 : 1) * finalDistance;
-        return proj.toLL([
-          projected.point[0] + normal[0] * signedDistance,
-          projected.point[1] + normal[1] * signedDistance,
-        ]);
-      }));
-    } else {
-      // What it does: Derives cumulative offsets from the three measured adjacent gaps.
-      // Why it exists: Automatic spacing uses each chain's own local tangent and avoids matching
-      // unequal or staggered roads by resampled array index.
-      // What problem it solves: Preserves road endpoints and prevents clamped-centerline collapse.
-      const changes = intervals.map((gap, i) => {
-        const desired = i === 1 ? target : sideTarget;
-        const delta = desired - gap.avg;
-        return widenOnly && delta < 0 ? 0 : delta;
-      });
-      const offsets = [0];
-      for (const change of changes) offsets.push(offsets[offsets.length - 1] + change);
-      const meanOffset = offsets.reduce((sum, offset) => sum + offset, 0) / offsets.length;
-      for (let i = 0; i < offsets.length; i++) offsets[i] -= meanOffset;
-
-      newLL = xy.map((line, chainIndex) => line.map((point, pointIndex) => {
-        const tangent = tangentAt(line, pointIndex);
-        let normal = [-tangent[1], tangent[0]];
-        if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
-          normal = [-normal[0], -normal[1]];
-        }
-        return proj.toLL([
-          point[0] + normal[0] * offsets[chainIndex],
-          point[1] + normal[1] * offsets[chainIndex],
-        ]);
-      }));
-    }
-    return {
+    const changes = intervals.map((gap, i) => {
+      const desired = i === 1 ? target : sideTarget;
+      const delta = desired - gap.avg;
+      return widenOnly && delta < 0 ? 0 : delta;
+    });
+    const offsets = [0];
+    for (const change of changes) offsets.push(offsets[offsets.length - 1] + change);
+    const meanOffset = offsets.reduce((sum, offset) => sum + offset, 0) / offsets.length;
+    for (let i = 0; i < offsets.length; i++) offsets[i] -= meanOffset;
+    const automatic = (lines) => lines.map((line, chainIndex) => line.map((point, pointIndex) => {
+      const tangent = tangentAt(line, pointIndex);
+      let normal = [-tangent[1], tangent[0]];
+      if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
+        normal = [-normal[0], -normal[1]];
+      }
+      return proj.toLL([
+        point[0] + normal[0] * offsets[chainIndex],
+        point[1] + normal[1] * offsets[chainIndex],
+      ]);
+    }));
+    const plan4 = {
       chains: orderedChains,
       proj,
+      automatic,
       stats: {
         min: Math.min(...intervals.map((gap) => gap.min)),
         max: Math.max(...intervals.map((gap) => gap.max)),
         avg: intervals[1].avg,
       },
       intervals,
-      newLL,
       sides: null,
       weights: null,
       mode: 'both',
       chainCount: 4,
       mergeNodes,
     };
+    const aligned = manualCenterlineLL?.length >= 2
+      ? alignToDrawnLine(plan4, manualCenterlineLL, target, sideTarget, widenOnly)
+      : null;
+    return aligned || { ...plan4, newLL: automatic(xy) };
   }
 
   const rows = [measureChain(xy[0], xy[1]), measureChain(xy[1], xy[0])];
@@ -254,46 +213,27 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
     low: { idx: 1 - highIdx, label: compassName(bearings[1 - highIdx]) },
   };
 
+  if (manualCenterlineLL?.length >= 2) {
+    const automatic = (lines) => {
+      const measured = [measureChain(lines[0], lines[1]), measureChain(lines[1], lines[0])];
+      return lines.map((line, i) => measured[i]
+        ? shiftedXY(line, measured[i], target, widenOnly, 0.5).map(proj.toLL)
+        : line.map(proj.toLL));
+    };
+    const plan2 = { chains, proj, stats, automatic, sides, weights: [0.5, 0.5], mode: 'both', chainCount: 2, mergeNodes };
+    const aligned = alignToDrawnLine(plan2, manualCenterlineLL, target, target, widenOnly);
+    if (aligned) return aligned;
+  }
+
   const chosen = mode === 'high' || mode === 'low' ? mode : 'both';
   const weights = chosen === 'both' ? [0.5, 0.5] : [0, 0];
   if (chosen !== 'both') weights[sides[chosen].idx] = 1;
-
   const newLL = xy.map((p, i) => (weights[i] === 0 ? null : shiftedXY(p, rows[i], target, widenOnly, weights[i]).map(proj.toLL)));
   return { chains, proj, stats, newLL, sides, weights, mode: chosen, chainCount: 2, mergeNodes };
 }
 
 function fail(message) {
   return { ok: false, message };
-}
-
-// What it does: projects the old and final geometry of an affected segment and translates
-// permanent hazards by the corresponding road displacement.
-// Why it exists: permanent hazards are separate WME entities tied to nearby segment geometry.
-// What problem it solves: prevents code 859 by keeping every camera and school zone on its
-// newly moved segment before the atomic edit is dispatched.
-function closestPointOnSegment(point, coords) {
-  let best = null;
-  let bestD2 = Infinity;
-  let bestDistance = 0;
-  for (let i = 0; i < coords.length - 1; i++) {
-    const ax = coords[i][0];
-    const ay = coords[i][1];
-    const bx = coords[i + 1][0];
-    const by = coords[i + 1][1];
-    const dx = bx - ax;
-    const dy = by - ay;
-    const len2 = dx * dx + dy * dy;
-    const t = len2 > 0 ? Math.max(0, Math.min(1, ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2)) : 0;
-    const x = ax + t * dx;
-    const y = ay + t * dy;
-    const d2 = (point[0] - x) * (point[0] - x) + (point[1] - y) * (point[1] - y);
-    if (d2 < bestD2) {
-      bestD2 = d2;
-      best = [x, y];
-      bestDistance = i + t;
-    }
-  }
-  return { point: best, distance: bestDistance, d2: bestD2 };
 }
 
 // What it does: finds a polyline position by cumulative longitudinal fraction and preserves the

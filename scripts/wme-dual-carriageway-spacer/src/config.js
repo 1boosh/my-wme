@@ -17,6 +17,11 @@ export const EARTH_RADIUS_M = 6371008.8;
 export const MAX_PLAUSIBLE_GAP_M = 150;
 export const MIN_TARGET_M = 2;
 export const MAX_TARGET_M = 100;
+// Distance past each end of the drawn line over which roads ease back to the automatic result.
+export const LINE_BLEND_M = 30;
+// Roads farther than this beyond their target offset from the line are not pulled to it.
+export const LINE_REACH_M = 60;
+export const LINE_LAYER = 'dcs-drawn-centerline';
 
 export const state = {
   sdk: null,
@@ -27,17 +32,7 @@ export const state = {
   selectionTimer: null,
   lastSelectionKey: '',
   manualCenterlineLL: null,
-  manualCenterlineSelectionKey: null,
   drawingCenterline: false,
-  centerlinePointerHandler: null,
-  centerlineKeyHandler: null,
-  centerlineDrawingId: 0,
-  centerlinePendingConversions: 0,
-  centerlineOverlay: null,
-  centerlineOverlayUpdateId: 0,
-  centerlineOverlayTimer: null,
-  centerlineFinishRequested: false,
-  centerlineSelectionKey: null,
 };
 
 export const log = (...args) => console.log(`${SCRIPT_NAME}:`, ...args);

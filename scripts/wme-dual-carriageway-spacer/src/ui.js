@@ -7,19 +7,19 @@
  * What problem it solves: Prevents stale road-mode choices and gives clear pre-edit feedback.
  */
 
-import { loadSettings, log, saveSettings, state } from './config.js';
-import { SCRIPT_ID, SCRIPT_NAME, MIN_TARGET_M, MAX_TARGET_M } from './config.js';
-import { findRoundaboutNodes, getSegment } from './sdk.js';
+import { log, saveSettings, state } from './config.js';
+import { LINE_LAYER, SCRIPT_ID, SCRIPT_NAME, MIN_TARGET_M, MAX_TARGET_M } from './config.js';
+import { findRoundaboutNodes } from './sdk.js';
 import { planShift, runShift } from './actions.js';
 
-export function setStatus(text, kind) {
+function setStatus(text, kind) {
   if (!state.ui) return;
   const colors = { info: '#555', ok: '#1b7f3b', error: '#c0392b' };
   state.ui.status.style.color = colors[kind] || colors.info;
   state.ui.status.textContent = text;
 }
 
-export function currentSelectionIds() {
+function currentSelectionIds() {
   try {
     const sel = state.sdk.Editing.getSelection();
     if (sel?.objectType === 'segment' && sel.ids?.length) return sel.ids.slice();
@@ -29,16 +29,13 @@ export function currentSelectionIds() {
   return [];
 }
 
-// What it does: Updates compass labels and resets road choice when selection identity changes.
-// Why it exists: A stale "high/low" choice could otherwise act on a different road after reselection.
-// What problem it solves: Makes the dropdown correspond to the currently viewed carriageways.
-export function updateModeOptions(plan, ids) {
+function updateModeOptions(plan, ids) {
   const key = ids.slice().sort((a, b) => a - b).join(',');
   if (key !== state.lastSelectionKey) {
     state.lastSelectionKey = key;
     state.ui.mode.value = 'both';
   }
-  state.ui.modeContainer.hidden = plan?.chainCount === 4;
+  state.ui.modeContainer.hidden = plan?.chainCount === 4 || !!plan?.usedLine;
   const [optBoth, optHigh, optLow] = state.ui.mode.options;
   optBoth.text = 'Both roads (the change is split between them)';
   if (plan && plan.sides) {
@@ -55,17 +52,13 @@ export function updateModeOptions(plan, ids) {
   }
 }
 
-export function refreshStatus() {
+function refreshStatus() {
   if (!state.ui) return;
   const ids = currentSelectionIds();
-  const selectionKey = ids.slice().sort((a, b) => a - b).join(',');
-  if (
-    !state.drawingCenterline &&
-    state.manualCenterlineLL &&
-    state.manualCenterlineSelectionKey !== selectionKey
-  ) {
-    state.manualCenterlineLL = null;
-    state.manualCenterlineSelectionKey = null;
+  updateLineButtons();
+  if (state.drawingCenterline) {
+    setStatus('Drawing: click to add points, drag to pan the map, double-click to finish. Esc cancels.', 'info');
+    return;
   }
   if (!ids.length) {
     updateModeOptions(null, ids);
@@ -89,19 +82,20 @@ export function refreshStatus() {
   }
   updateModeOptions(plan, ids);
   const mode = state.ui.mode.value;
-  const moving = plan.chainCount === 4 || mode === 'both'
-    ? plan.chains
-    : [plan.chains[plan.sides[mode].idx]];
+  const bothMove = plan.chainCount === 4 || plan.usedLine || mode === 'both';
+  const moving = bothMove ? plan.chains : [plan.chains[plan.sides[mode].idx]];
   const s = plan.stats;
   let rbNote = '';
   if (state.ui.keepRb.checked) {
     const rb = findRoundaboutNodes(moving, new Set(ids));
     if (rb.fixed.size) rbNote = ` ${rb.fixed.size} roundabout connection(s) will stay in place.`;
   }
-  const modeNote = mode === 'both' || plan.chainCount === 4 ? '' : ` Only the road on the ${plan.sides[mode].label} side will move.`;
-  const centerlineNote = plan.chainCount === 4
-    ? (state.manualCenterlineLL ? ` Reference: drawn centerline (${state.manualCenterlineLL.length} points).` : ' Reference: automatic midpoint centerline.')
-    : '';
+  const modeNote = bothMove ? '' : ` Only the road on the ${plan.sides[mode].label} side will move.`;
+  const centerlineNote = !state.manualCenterlineLL
+    ? ''
+    : plan.usedLine
+      ? ' Roads will align to the drawn line; parts beyond it use the automatic centerline.'
+      : ' The drawn line does not cover these roads, so the automatic centerline is used.';
   const gapNote = plan.chainCount === 4
     ? ` Current gaps (left to right): ${plan.intervals.map((gap) => gap.avg.toFixed(1)).join(' / ')} m; target center ${parsedGap} m and sides ${parsedSideGap} m.`
     : ` Current gap: min ${s.min.toFixed(1)} m · avg ${s.avg.toFixed(1)} m · max ${s.max.toFixed(1)} m.`;
@@ -111,23 +105,15 @@ export function refreshStatus() {
   );
 }
 
-export function onApplyClick() {
+function onApplyClick() {
   const ids = currentSelectionIds();
   if (!ids.length) {
     setStatus('Select all segments of both carriageways or all four parallel roads first.', 'error');
     return;
   }
   if (state.drawingCenterline) {
-    setStatus('Finish or cancel the drawn centerline before applying spacing.', 'error');
+    setStatus('Finish the line (double-click) or cancel it (Esc) before applying spacing.', 'error');
     return;
-  }
-  const selectionKey = ids.slice().sort((a, b) => a - b).join(',');
-  let manualCenterline = state.manualCenterlineLL;
-  if (
-    state.drawingCenterline ||
-    (manualCenterline && state.manualCenterlineSelectionKey !== selectionKey)
-  ) {
-    manualCenterline = null;
   }
   const target = parseFloat(state.ui.gap.value);
   const sideTarget = parseFloat(state.ui.sideGap.value);
@@ -136,7 +122,6 @@ export function onApplyClick() {
   state.settings.widenOnly = state.ui.widenOnly.checked;
   state.settings.keepRoundabout = state.ui.keepRb.checked;
   saveSettings();
-
   const result = runShift(
     ids,
     target,
@@ -144,252 +129,69 @@ export function onApplyClick() {
     state.settings.keepRoundabout,
     state.ui.mode.value,
     sideTarget,
-    manualCenterline
+    state.manualCenterlineLL
   );
   setStatus(result.message, result.ok ? 'ok' : 'error');
   log(result.message);
 }
 
-// What it does: Starts, extends, finishes, and clears a temporary map-drawn centerline.
-// Why it exists: Users can override an imperfect automatic midpoint for asymmetric or curved roads.
-// What problem it solves: A manual reference removes the need for converge-then-widen sequences
-// and prevents a malformed automatic axis from dictating the final symmetric geometry.
-export function stopDrawingCenterline() {
-  state.drawingCenterline = false;
-  state.centerlinePendingConversions = 0;
-  state.centerlineFinishRequested = false;
-  state.centerlineDrawingId++;
-  if (state.centerlineOverlayTimer) {
-    clearInterval(state.centerlineOverlayTimer);
-    state.centerlineOverlayTimer = null;
+function showDrawnLine() {
+  try {
+    state.sdk.Map.removeAllFeaturesFromLayer({ layerName: LINE_LAYER });
+    if (!state.manualCenterlineLL) return;
+    state.sdk.Map.addFeatureToLayer({
+      layerName: LINE_LAYER,
+      feature: {
+        id: 'dcs-centerline',
+        type: 'Feature',
+        properties: {},
+        geometry: { type: 'LineString', coordinates: state.manualCenterlineLL },
+      },
+    });
+  } catch (err) {
+    log('could not show the drawn line', err);
   }
-  if (state.centerlineOverlay) {
-    state.centerlineOverlay.remove();
-    state.centerlineOverlay = null;
-  }
-  if (state.centerlinePointerHandler) {
-    document.removeEventListener('pointerdown', state.centerlinePointerHandler, true);
-    state.centerlinePointerHandler = null;
-  }
-  if (state.centerlineKeyHandler) {
-    document.removeEventListener('keydown', state.centerlineKeyHandler, true);
-    state.centerlineKeyHandler = null;
-  }
-  if (state.ui?.drawCenterline) state.ui.drawCenterline.textContent = 'Draw centerline';
 }
 
-export function finishDrawingCenterline(cancel = false) {
-  if (!cancel && state.centerlinePendingConversions > 0) {
-    state.centerlineFinishRequested = true;
-    setStatus('Finishing the centerline: waiting for the last map click to resolve.', 'info');
-    return;
-  }
-  stopDrawingCenterline();
-  if (cancel) {
-    state.manualCenterlineLL = null;
-    state.manualCenterlineSelectionKey = null;
-    state.centerlineSelectionKey = null;
-    setStatus('Centerline drawing cancelled. Automatic midpoint centerline restored.', 'info');
+function updateLineButtons() {
+  state.ui.drawCenterline.disabled = state.drawingCenterline;
+  state.ui.clearCenterline.disabled = state.drawingCenterline || !state.manualCenterlineLL;
+}
+
+async function startDrawingCenterline() {
+  if (state.drawingCenterline) return;
+  state.drawingCenterline = true;
+  state.ui.drawCenterline.blur();
+  refreshStatus();
+  let failure = null;
+  try {
+    // WME's own line tool: click to add points, drag to pan, double-click to finish.
+    const line = await state.sdk.Map.drawLine();
+    const coordinates = (line?.coordinates || line?.geometry?.coordinates || []).map((c) => [c[0], c[1]]);
+    if (coordinates.length >= 2) {
+      state.manualCenterlineLL = coordinates;
+      showDrawnLine();
+    } else {
+      failure = 'A line needs at least two points.';
+    }
+  } catch (err) {
+    const cancelled = state.sdk.Errors?.InvalidStateError && err instanceof state.sdk.Errors.InvalidStateError;
+    log('line drawing ended without a line', err);
+    if (!cancelled) failure = `Could not draw the line (${err?.message ?? err}).`;
+  } finally {
+    state.drawingCenterline = false;
     refreshStatus();
-    return;
+    if (failure) setStatus(failure, 'error');
   }
-  if (!Array.isArray(state.manualCenterlineLL) || state.manualCenterlineLL.length < 2) {
-    state.manualCenterlineLL = null;
-    state.manualCenterlineSelectionKey = null;
-    state.centerlineSelectionKey = null;
-    setStatus('A centerline needs at least two map points.', 'error');
-    refreshStatus();
-    return;
-  }
-  const ids = currentSelectionIds();
-  const selectionKey = ids.slice().sort((a, b) => a - b).join(',');
-  if (state.centerlineSelectionKey !== selectionKey) {
-    state.manualCenterlineLL = null;
-    state.manualCenterlineSelectionKey = null;
-    state.centerlineSelectionKey = null;
-    setStatus('The road selection changed during centerline drawing. Draw the centerline again.', 'error');
-    refreshStatus();
-    return;
-  }
-  state.manualCenterlineSelectionKey = selectionKey;
-  state.centerlineSelectionKey = null;
-  setStatus(`Drawn centerline ready with ${state.manualCenterlineLL.length} points.`, 'ok');
+}
+
+function clearDrawnLine() {
+  state.manualCenterlineLL = null;
+  showDrawnLine();
   refreshStatus();
 }
 
-// What it does: Creates a pointer-transparent SVG preview over the WME map.
-// Why it exists: Manual centerline points otherwise have no visible feedback while drawing.
-// What problem it solves: Users can see the line and correct points before applying the spacing.
-export function ensureCenterlineOverlay() {
-  if (state.centerlineOverlay?.isConnected) return state.centerlineOverlay;
-  const mapElement =
-    document.querySelector('.ol-viewport') ||
-    document.querySelector('canvas')?.parentElement ||
-    document.querySelector('#map');
-  if (!mapElement) return null;
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('class', 'dcs-centerline-overlay');
-  svg.setAttribute('width', '100%');
-  svg.setAttribute('height', '100%');
-  const rect = mapElement.getBoundingClientRect();
-  svg.setAttribute('viewBox', `0 0 ${Math.max(1, rect.width)} ${Math.max(1, rect.height)}`);
-  Object.assign(svg.style, {
-    position: 'absolute',
-    inset: '0',
-    width: '100%',
-    height: '100%',
-    pointerEvents: 'none',
-    zIndex: '1000',
-  });
-  mapElement.appendChild(svg);
-  state.centerlineOverlay = svg;
-  return svg;
-}
-
-export async function updateCenterlineOverlay(drawingId) {
-  const svg = ensureCenterlineOverlay();
-  if (!svg) return;
-  const mapElement = svg.parentElement;
-  if (mapElement) {
-    const rect = mapElement.getBoundingClientRect();
-    svg.setAttribute('viewBox', `0 0 ${Math.max(1, rect.width)} ${Math.max(1, rect.height)}`);
-  }
-  if (!state.drawingCenterline || state.centerlineDrawingId !== drawingId) return;
-  if (!state.sdk?.Map?.getMapPixelFromLonLat) return;
-  const updateId = ++state.centerlineOverlayUpdateId;
-  const pixels = [];
-  for (const [lon, lat] of state.manualCenterlineLL) {
-    try {
-      const pixel = await state.sdk.Map.getMapPixelFromLonLat({ lonLat: { lon, lat } });
-      if (
-        state.drawingCenterline &&
-        state.centerlineDrawingId === drawingId &&
-        pixel &&
-        Number.isFinite(pixel.x) &&
-        Number.isFinite(pixel.y)
-      ) {
-        pixels.push({ x: pixel.x, y: pixel.y });
-      }
-    } catch (err) {
-      log('centerline preview conversion failed', err);
-    }
-  }
-  if (
-    !state.drawingCenterline ||
-    state.centerlineDrawingId !== drawingId ||
-    state.centerlineOverlayUpdateId !== updateId
-  ) return;
-  svg.replaceChildren();
-  if (pixels.length > 1) {
-    const polyline = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
-    polyline.setAttribute('points', pixels.map((point) => `${point.x},${point.y}`).join(' '));
-    polyline.setAttribute('fill', 'none');
-    polyline.setAttribute('stroke', '#00aaff');
-    polyline.setAttribute('stroke-width', '4');
-    polyline.setAttribute('stroke-opacity', '0.75');
-    polyline.setAttribute('stroke-linecap', 'round');
-    polyline.setAttribute('stroke-linejoin', 'round');
-    svg.appendChild(polyline);
-  }
-  for (const point of pixels) {
-    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-    circle.setAttribute('cx', String(point.x));
-    circle.setAttribute('cy', String(point.y));
-    circle.setAttribute('r', '5');
-    circle.setAttribute('fill', '#00aaff');
-    circle.setAttribute('fill-opacity', '0.75');
-    circle.setAttribute('stroke', '#ffffff');
-    circle.setAttribute('stroke-width', '1.5');
-    svg.appendChild(circle);
-  }
-}
-
-export function startDrawingCenterline() {
-  if (state.drawingCenterline) {
-    finishDrawingCenterline(false);
-    return;
-  }
-  state.manualCenterlineLL = [];
-  state.manualCenterlineSelectionKey = null;
-  const startIds = currentSelectionIds();
-  state.centerlineSelectionKey = startIds.slice().sort((a, b) => a - b).join(',');
-  state.centerlinePendingConversions = 0;
-  state.centerlineFinishRequested = false;
-  state.drawingCenterline = true;
-  state.centerlineDrawingId++;
-  const drawingId = state.centerlineDrawingId;
-  let nextPointIndex = 0;
-  const pendingPoints = new Map();
-  if (state.ui?.drawCenterline) state.ui.drawCenterline.textContent = 'Finish centerline';
-  ensureCenterlineOverlay();
-  if (state.centerlineOverlayTimer) clearInterval(state.centerlineOverlayTimer);
-  state.centerlineOverlayTimer = setInterval(() => {
-    if (state.drawingCenterline) updateCenterlineOverlay(drawingId);
-  }, 300);
-
-  state.centerlinePointerHandler = async (event) => {
-    if (!state.drawingCenterline || event.target?.closest?.('.dcs-centerline-control')) return;
-    const mapElement =
-      document.querySelector('.ol-viewport') ||
-      document.querySelector('canvas') ||
-      document.querySelector('#map');
-    if (!mapElement?.contains(event.target) && event.target !== mapElement) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const pointIndex = nextPointIndex++;
-    if (typeof state.sdk?.Map?.getLonLatFromPixel !== 'function') {
-      setStatus('Map coordinate conversion is unavailable while drawing the centerline.', 'error');
-      return;
-    }
-    state.centerlinePendingConversions++;
-    try {
-      const result = await state.sdk.Map.getLonLatFromPixel({ x: event.clientX, y: event.clientY });
-      if (!state.drawingCenterline || state.centerlineDrawingId !== drawingId) return;
-      const lon = Number(result?.lon ?? result?.lng);
-      const lat = Number(result?.lat);
-      if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
-      const point = [lon, lat];
-      pendingPoints.set(pointIndex, point);
-      state.manualCenterlineLL = [...pendingPoints.entries()]
-        .sort((a, b) => a[0] - b[0])
-        .map((entry) => entry[1]);
-      updateCenterlineOverlay(drawingId);
-      setStatus(`Centerline point ${state.manualCenterlineLL.length} added. Press Enter or Finish to apply.`, 'info');
-    } catch (err) {
-      log('centerline point conversion failed', err);
-      setStatus('Could not convert that map click to a centerline point.', 'error');
-    } finally {
-      if (state.centerlineDrawingId === drawingId) {
-        state.centerlinePendingConversions = Math.max(0, state.centerlinePendingConversions - 1);
-        if (state.centerlinePendingConversions === 0 && state.centerlineFinishRequested) {
-          state.centerlineFinishRequested = false;
-          finishDrawingCenterline(false);
-        }
-      }
-    }
-  };
-  state.centerlineKeyHandler = (event) => {
-    if (!state.drawingCenterline) return;
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      finishDrawingCenterline(false);
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      finishDrawingCenterline(true);
-    }
-  };
-  document.addEventListener('pointerdown', state.centerlinePointerHandler, true);
-  document.addEventListener('keydown', state.centerlineKeyHandler, true);
-  setStatus('Click two or more map locations for the centerline. Press Enter to finish or Esc to cancel.', 'info');
-}
-
-// What it does: Creates the sidebar DOM and wires persisted controls and selection events.
-// Why it exists: It is the only module that owns unsafeWindow.W UI registration.
-// What problem it solves: Keeps UI layout separate from WME geometry and action logic.
-export async function initUi() {
-  // What it does: resolves WME through unsafeWindow first and window as a fallback.
-  // Why it exists: Tampermonkey grants can expose W on unsafeWindow or window depending on startup scope.
-  // What problem it solves: prevents UI registration from failing due to an unavailable unsafeWindow.W.
+async function initUi() {
   const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const W = page?.W || (typeof window !== 'undefined' ? window.W : undefined);
   let tab;
@@ -402,7 +204,6 @@ export async function initUi() {
   const { tabLabel, tabPane } = tab;
   tabLabel.innerText = 'DCS';
   tabLabel.title = 'Dual Carriageway Spacer';
-
   tabPane.innerHTML = `
       <div style="padding:8px 10px;">
         <h4 style="margin:0 0 8px 0;">Dual Carriageway Spacer</h4>
@@ -432,16 +233,14 @@ export async function initUi() {
           <label style="font-weight:normal;"><input id="dcs-widen-only" type="checkbox"> Only widen (never pull closer)</label><br>
           <label style="font-weight:normal;"><input id="dcs-keep-rb" type="checkbox"> Don't move nodes connected to a roundabout</label>
         </div>
-        <div class="dcs-centerline-control" style="margin-bottom:8px;">
-          <button id="dcs-draw-centerline" class="dcs-centerline-control btn btn-default btn-xs" type="button">Draw centerline</button>
-          <button id="dcs-clear-centerline" class="dcs-centerline-control btn btn-default btn-xs" type="button">Use automatic centerline</button>
+        <div style="margin-bottom:8px;">
+          <button id="dcs-draw-centerline" class="btn btn-default btn-xs" type="button">Draw line</button>
+          <button id="dcs-clear-centerline" class="btn btn-default btn-xs" type="button">Clear line</button>
         </div>
         <button id="dcs-apply" type="button" class="btn btn-primary btn-sm">Set gap</button>
         <div id="dcs-status" style="margin-top:10px;font-size:12px;line-height:1.4;"></div>
       </div>`;
-
   await W.userscripts.waitForElementConnected(tabPane);
-
   state.ui = {
     gap: tabPane.querySelector('#dcs-gap'),
     sideGap: tabPane.querySelector('#dcs-side-gap'),
@@ -462,20 +261,20 @@ export async function initUi() {
     refreshStatus();
   });
   state.ui.drawCenterline.addEventListener('click', startDrawingCenterline);
-  state.ui.clearCenterline.addEventListener('click', () => {
-    if (state.drawingCenterline) stopDrawingCenterline();
-    state.manualCenterlineLL = null;
-    state.manualCenterlineSelectionKey = null;
-    state.centerlineSelectionKey = null;
-    setStatus('Automatic midpoint centerline restored.', 'info');
-    refreshStatus();
-  });
+  state.ui.clearCenterline.addEventListener('click', clearDrawnLine);
+  try {
+    state.sdk.Map.addLayer({
+      layerName: LINE_LAYER,
+      styleRules: [{ style: { strokeColor: '#00aaff', strokeWidth: 4, strokeOpacity: 0.8, strokeDashstyle: 'dash', pointerEvents: 'none' } }],
+    });
+  } catch (err) {
+    log('could not add the drawn line layer', err);
+  }
   state.ui.apply.addEventListener('click', onApplyClick);
   state.ui.gap.addEventListener('change', refreshStatus);
   state.ui.sideGap.addEventListener('change', refreshStatus);
   state.ui.widenOnly.addEventListener('change', refreshStatus);
   state.ui.mode.addEventListener('change', refreshStatus);
-
   state.sdk.Events.on({
     eventName: 'wme-selection-changed',
     eventHandler: () => {
@@ -483,6 +282,7 @@ export async function initUi() {
       state.selectionTimer = setTimeout(refreshStatus, 150);
     },
   });
-
   refreshStatus();
 }
+
+export { initUi };
