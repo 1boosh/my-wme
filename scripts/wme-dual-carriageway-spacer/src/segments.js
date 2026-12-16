@@ -96,7 +96,13 @@ export function buildChains(ids) {
   // What problem it solves: Keeps each carriageway's tangent direction and shared endpoints independent.
   const chainLinks = new Map();
   const linkedSegments = new Map([...segs.keys()].map((id) => [id, new Set()]));
+  const mergeNodes = new Set();
   for (const [nid, attached] of nodeSegs) {
+    // What it does: Marks real merge/branch nodes as fixed rather than movable chain joints.
+    // Why it exists: Nodes with 3 or more selected segments represent a junction, not an ordinary
+    // two-road carriageway endpoint that should follow an offset normal.
+    // What problem it solves: Prevents side-road ends from being pulled onto an intersecting road.
+    if (attached.length > 2) mergeNodes.add(nid);
     if (attached.length < 2) continue;
     const origin = segs.get(attached[0]).geometry.coordinates[
       segs.get(attached[0]).fromNodeId === nid ? 0 : segs.get(attached[0]).geometry.coordinates.length - 1
@@ -142,6 +148,8 @@ export function buildChains(ids) {
       chainLinks.get(nid).set(b, a);
       linkedSegments.get(a).add(b);
       linkedSegments.get(b).add(a);
+    } else if (attached.length === 2) {
+      mergeNodes.add(nid);
     }
   }
 
@@ -180,5 +188,5 @@ export function buildChains(ids) {
     if (chain.error) return chain;
     chains.push(chain);
   }
-  return { chains };
+  return { chains, mergeNodes };
 }

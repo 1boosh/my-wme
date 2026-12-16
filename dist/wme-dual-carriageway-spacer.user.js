@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Dual Carriageway Spacer
 // @namespace    wme.dual.carriageway.spacer
-// @version      1.14.00
+// @version      1.14.01
 // @description  Sidebar tool: adjusts the gap between two carriageways or independently spaces four parallel roads, moving connected roads along with them.
 // @author       Boosh
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -405,7 +405,9 @@
     }
     const chainLinks = /* @__PURE__ */ new Map();
     const linkedSegments = new Map([...segs.keys()].map((id) => [id, /* @__PURE__ */ new Set()]));
+    const mergeNodes = /* @__PURE__ */ new Set();
     for (const [nid, attached] of nodeSegs) {
+      if (attached.length > 2) mergeNodes.add(nid);
       if (attached.length < 2) continue;
       const origin = segs.get(attached[0]).geometry.coordinates[segs.get(attached[0]).fromNodeId === nid ? 0 : segs.get(attached[0]).geometry.coordinates.length - 1];
       const latScale = Math.cos(origin[1] * Math.PI / 180);
@@ -449,6 +451,8 @@
         chainLinks.get(nid).set(b, a);
         linkedSegments.get(a).add(b);
         linkedSegments.get(b).add(a);
+      } else if (attached.length === 2) {
+        mergeNodes.add(nid);
       }
     }
     const seen = /* @__PURE__ */ new Set();
@@ -481,7 +485,7 @@
       if (chain.error) return chain;
       chains.push(chain);
     }
-    return { chains };
+    return { chains, mergeNodes };
   }
   var init_segments = __esm({
     "scripts/wme-dual-carriageway-spacer/src/segments.js"() {
@@ -496,7 +500,7 @@
   function planShift(ids, target, widenOnly, mode = "both", sideTarget = target) {
     const built = buildChains(ids);
     if (built.error) return built;
-    const { chains } = built;
+    const { chains, mergeNodes = /* @__PURE__ */ new Set() } = built;
     if (!Number.isFinite(target) || target < MIN_TARGET_M || target > MAX_TARGET_M) {
       return { error: `Center gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.` };
     }
@@ -616,7 +620,8 @@
         sides: null,
         weights: null,
         mode: "both",
-        chainCount: 4
+        chainCount: 4,
+        mergeNodes
       };
     }
     const rows = [measureChain(xy[0], xy[1]), measureChain(xy[1], xy[0])];
@@ -657,7 +662,7 @@
     const weights = chosen === "both" ? [0.5, 0.5] : [0, 0];
     if (chosen !== "both") weights[sides[chosen].idx] = 1;
     const newLL = xy.map((p, i) => weights[i] === 0 ? null : shiftedXY(p, rows[i], target, widenOnly, weights[i]).map(proj.toLL));
-    return { chains, proj, stats, newLL, sides, weights, mode: chosen, chainCount: 2 };
+    return { chains, proj, stats, newLL, sides, weights, mode: chosen, chainCount: 2, mergeNodes };
   }
   function fail(message) {
     return { ok: false, message };
@@ -873,6 +878,7 @@
     }
     const selected = new Set(ids);
     const fixedNodes = /* @__PURE__ */ new Set();
+    for (const nid of plan.mergeNodes || []) fixedNodes.add(nid);
     if (keepRoundabout) {
       const rb = findRoundaboutNodes(plan.chains.filter((c, ci) => plan.newLL[ci]), selected);
       if (rb.missing !== null) {

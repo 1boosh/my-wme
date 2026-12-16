@@ -34,7 +34,7 @@ export function compassName(bearing) {
 export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = target) {
   const built = buildChains(ids);
   if (built.error) return built;
-  const { chains } = built;
+  const { chains, mergeNodes = new Set() } = built;
   if (!Number.isFinite(target) || target < MIN_TARGET_M || target > MAX_TARGET_M) {
     return { error: `Center gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.` };
   }
@@ -169,6 +169,7 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
       weights: null,
       mode: 'both',
       chainCount: 4,
+      mergeNodes,
     };
   }
 
@@ -215,7 +216,7 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
   if (chosen !== 'both') weights[sides[chosen].idx] = 1;
 
   const newLL = xy.map((p, i) => (weights[i] === 0 ? null : shiftedXY(p, rows[i], target, widenOnly, weights[i]).map(proj.toLL)));
-  return { chains, proj, stats, newLL, sides, weights, mode: chosen, chainCount: 2 };
+  return { chains, proj, stats, newLL, sides, weights, mode: chosen, chainCount: 2, mergeNodes };
 }
 
 function fail(message) {
@@ -492,6 +493,7 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
 
   const selected = new Set(ids);
   const fixedNodes = new Set();
+  for (const nid of plan.mergeNodes || []) fixedNodes.add(nid);
   if (keepRoundabout) {
     const rb = findRoundaboutNodes(plan.chains.filter((c, ci) => plan.newLL[ci]), selected);
     if (rb.missing !== null) {
