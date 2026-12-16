@@ -56,6 +56,78 @@ export function closestPointOnPolyline(p, poly) {
   return best;
 }
 
+// What it does: Resamples a polyline by cumulative distance for stable point matching.
+// Why it exists: Four carriageways commonly have different vertex counts and segment lengths.
+// What problem it solves: Prevents midpoint centerlines and curved-road offsets from depending
+// on unequal WME vertex spacing.
+export function resamplePolyline(poly, count = 256) {
+  if (!Array.isArray(poly) || poly.length === 0) return [];
+  if (poly.length === 1) return poly.map((point) => point.slice());
+  const lengths = [0];
+  for (let i = 1; i < poly.length; i++) {
+    lengths[i] = lengths[i - 1] + Math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1]);
+  }
+  const total = lengths[lengths.length - 1];
+  if (!(total > 0)) return poly.map((point) => point.slice());
+  const result = [];
+  const samples = Math.max(2, count);
+  for (let i = 0; i < samples; i++) {
+    const target = (total * i) / (samples - 1);
+    let segment = 1;
+    while (segment < lengths.length && target > lengths[segment]) segment++;
+    segment = Math.min(segment, poly.length - 1);
+    const segmentLength = lengths[segment] - lengths[segment - 1];
+    const t = segmentLength > 0 ? (target - lengths[segment - 1]) / segmentLength : 0;
+    result.push([
+      poly[segment - 1][0] + (poly[segment][0] - poly[segment - 1][0]) * t,
+      poly[segment - 1][1] + (poly[segment][1] - poly[segment - 1][1]) * t,
+    ]);
+  }
+  return result;
+}
+
+// What it does: Finds the nearest point and normalized perpendicular normal on a reference polyline.
+// Why it exists: It gives every carriageway vertex one stable cross-road projection and normal.
+// What problem it solves: Replaces independent road-local normals and cumulative four-road offsets
+// with one common reference geometry.
+export function projectOntoPolyline(point, poly) {
+  if (!Array.isArray(poly) || poly.length === 0) return null;
+  if (poly.length === 1) return { point: poly[0].slice(), normal: [1, 0], segmentIndex: 0, segmentT: 0, d2: (point[0] - poly[0][0]) ** 2 + (point[1] - poly[0][1]) ** 2 };
+  let bestD2 = Infinity;
+  let bestPoint = null;
+  let bestNormal = null;
+  let bestSegmentIndex = 0;
+  let bestSegmentT = 0;
+  for (let i = 0; i < poly.length - 1; i++) {
+    const ax = poly[i][0];
+    const ay = poly[i][1];
+    const bx = poly[i + 1][0];
+    const by = poly[i + 1][1];
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    const t = len2 > 0 ? Math.max(0, Math.min(1, ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2)) : 0;
+    const qx = ax + dx * t;
+    const qy = ay + dy * t;
+    const d2 = (point[0] - qx) ** 2 + (point[1] - qy) ** 2;
+    if (d2 < bestD2) {
+      const length = Math.sqrt(len2);
+      bestD2 = d2;
+      bestPoint = [qx, qy];
+      bestNormal = length > 0 ? [-dy / length, dx / length] : [1, 0];
+      bestSegmentIndex = i;
+      bestSegmentT = t;
+    }
+  }
+  return {
+    point: bestPoint,
+    normal: bestNormal,
+    segmentIndex: bestSegmentIndex,
+    segmentT: bestSegmentT,
+    d2: bestD2,
+  };
+}
+
 // What it does: Measures each local-road vertex's positive lateral gap to the opposite chain.
 // Why it exists: Perpendicular gap is the spacing target on straight and curved road sections.
 // What problem it solves: Keeps sign normalization consistent for both carriageway directions.

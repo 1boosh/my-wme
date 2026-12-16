@@ -66,7 +66,14 @@
         settings: { ...DEFAULTS },
         ui: null,
         selectionTimer: null,
-        lastSelectionKey: ""
+        lastSelectionKey: "",
+        manualCenterlineLL: null,
+        manualCenterlineSelectionKey: null,
+        drawingCenterline: false,
+        centerlinePointerHandler: null,
+        centerlineKeyHandler: null,
+        centerlineDrawingId: 0,
+        centerlinePendingConversions: 0
       };
       log2 = (...args) => console.log(`${SCRIPT_NAME}:`, ...args);
     }
@@ -299,6 +306,68 @@
     }
     return best;
   }
+  function resamplePolyline(poly, count = 256) {
+    if (!Array.isArray(poly) || poly.length === 0) return [];
+    if (poly.length === 1) return poly.map((point) => point.slice());
+    const lengths = [0];
+    for (let i = 1; i < poly.length; i++) {
+      lengths[i] = lengths[i - 1] + Math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1]);
+    }
+    const total = lengths[lengths.length - 1];
+    if (!(total > 0)) return poly.map((point) => point.slice());
+    const result = [];
+    const samples = Math.max(2, count);
+    for (let i = 0; i < samples; i++) {
+      const target = total * i / (samples - 1);
+      let segment = 1;
+      while (segment < lengths.length && target > lengths[segment]) segment++;
+      segment = Math.min(segment, poly.length - 1);
+      const segmentLength = lengths[segment] - lengths[segment - 1];
+      const t = segmentLength > 0 ? (target - lengths[segment - 1]) / segmentLength : 0;
+      result.push([
+        poly[segment - 1][0] + (poly[segment][0] - poly[segment - 1][0]) * t,
+        poly[segment - 1][1] + (poly[segment][1] - poly[segment - 1][1]) * t
+      ]);
+    }
+    return result;
+  }
+  function projectOntoPolyline(point, poly) {
+    if (!Array.isArray(poly) || poly.length === 0) return null;
+    if (poly.length === 1) return { point: poly[0].slice(), normal: [1, 0], segmentIndex: 0, segmentT: 0, d2: (point[0] - poly[0][0]) ** 2 + (point[1] - poly[0][1]) ** 2 };
+    let bestD2 = Infinity;
+    let bestPoint = null;
+    let bestNormal = null;
+    let bestSegmentIndex = 0;
+    let bestSegmentT = 0;
+    for (let i = 0; i < poly.length - 1; i++) {
+      const ax = poly[i][0];
+      const ay = poly[i][1];
+      const bx = poly[i + 1][0];
+      const by = poly[i + 1][1];
+      const dx = bx - ax;
+      const dy = by - ay;
+      const len2 = dx * dx + dy * dy;
+      const t = len2 > 0 ? Math.max(0, Math.min(1, ((point[0] - ax) * dx + (point[1] - ay) * dy) / len2)) : 0;
+      const qx = ax + dx * t;
+      const qy = ay + dy * t;
+      const d2 = (point[0] - qx) ** 2 + (point[1] - qy) ** 2;
+      if (d2 < bestD2) {
+        const length = Math.sqrt(len2);
+        bestD2 = d2;
+        bestPoint = [qx, qy];
+        bestNormal = length > 0 ? [-dy / length, dx / length] : [1, 0];
+        bestSegmentIndex = i;
+        bestSegmentT = t;
+      }
+    }
+    return {
+      point: bestPoint,
+      normal: bestNormal,
+      segmentIndex: bestSegmentIndex,
+      segmentT: bestSegmentT,
+      d2: bestD2
+    };
+  }
   function measureChain(xy, otherXY) {
     const rows = xy.map((p, i) => {
       const t = tangentAt(xy, i);
@@ -497,7 +566,7 @@
   function compassName(bearing) {
     return COMPASS[Math.round((bearing % 360 + 360) % 360 / 45) % 8];
   }
-  function planShift(ids, target, widenOnly, mode = "both", sideTarget = target) {
+  function planShift(ids, target, widenOnly, mode = "both", sideTarget = target, manualCenterlineLL = null) {
     const built = buildChains(ids);
     if (built.error) return built;
     const { chains, mergeNodes = /* @__PURE__ */ new Set() } = built;
@@ -586,27 +655,50 @@
           return { error: `Adjacent selected roads are ${gap.avg.toFixed(0)} m apart on average - that does not look like a set of parallel carriageways.` };
         }
       }
-      const changes = intervals.map((gap, i) => {
-        const desired = i === 1 ? target : sideTarget;
-        const delta = desired - gap.avg;
-        return widenOnly && delta < 0 ? 0 : delta;
-      });
-      const offsets = [0];
-      for (const change of changes) offsets.push(offsets[offsets.length - 1] + change);
-      const meanOffset = offsets.reduce((sum2, offset) => sum2 + offset, 0) / offsets.length;
-      for (let i = 0; i < offsets.length; i++) offsets[i] -= meanOffset;
-      const newLL2 = xy.map((line, chainIndex) => {
-        const shifted = line.map((point, pointIndex) => {
-          const tangent = tangentAt(line, pointIndex);
-          let normal = [-tangent[1], tangent[0]];
-          if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) normal = [-normal[0], -normal[1]];
-          return proj.toLL([
-            point[0] + normal[0] * offsets[chainIndex],
-            point[1] + normal[1] * offsets[chainIndex]
-          ]);
-        });
-        return shifted;
-      });
+      let reference;
+      if (manualCenterlineLL && manualCenterlineLL.length >= 2) {
+        reference = resamplePolyline(manualCenterlineLL.map(proj.toXY), 256);
+      } else {
+        const middleLeft = resamplePolyline(xy[1], 256);
+        let middleRightRaw = xy[2];
+        const directDistance = Math.hypot(xy[1][0][0] - middleRightRaw[0][0], xy[1][0][1] - middleRightRaw[0][1]) + Math.hypot(
+          xy[1][xy[1].length - 1][0] - middleRightRaw[middleRightRaw.length - 1][0],
+          xy[1][xy[1].length - 1][1] - middleRightRaw[middleRightRaw.length - 1][1]
+        );
+        const reversedDistance = Math.hypot(xy[1][0][0] - middleRightRaw[middleRightRaw.length - 1][0], xy[1][0][1] - middleRightRaw[middleRightRaw.length - 1][1]) + Math.hypot(
+          xy[1][xy[1].length - 1][0] - middleRightRaw[0][0],
+          xy[1][xy[1].length - 1][1] - middleRightRaw[0][1]
+        );
+        if (reversedDistance < directDistance) middleRightRaw = middleRightRaw.slice().reverse();
+        const middleRight = resamplePolyline(middleRightRaw, 256);
+        reference = middleLeft.map((point, i) => [
+          (point[0] + middleRight[i][0]) / 2,
+          (point[1] + middleRight[i][1]) / 2
+        ]);
+      }
+      if (reference.length < 2) {
+        return { error: "The reference centerline is too short. Draw at least two points or use automatic centerline mode." };
+      }
+      const newLL2 = xy.map((line, chainIndex) => line.map((point) => {
+        const projected = projectOntoPolyline(point, reference);
+        let normal = projected.normal.slice();
+        if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
+          normal = [-normal[0], -normal[1]];
+        }
+        const isLeft = chainIndex < 2;
+        const targetDistance = isLeft ? chainIndex === 0 ? sideTarget : target / 2 : chainIndex === 3 ? sideTarget : target / 2;
+        const desiredSigned = (isLeft ? -1 : 1) * targetDistance;
+        let finalSigned = desiredSigned;
+        if (widenOnly) {
+          const currentSigned = (point[0] - projected.point[0]) * normal[0] + (point[1] - projected.point[1]) * normal[1];
+          const currentMagnitude = Math.abs(currentSigned);
+          finalSigned = (isLeft ? -1 : 1) * Math.max(targetDistance, currentMagnitude);
+        }
+        return proj.toLL([
+          projected.point[0] + normal[0] * finalSigned,
+          projected.point[1] + normal[1] * finalSigned
+        ]);
+      }));
       return {
         chains: orderedChains,
         proj,
@@ -864,14 +956,14 @@
     }
     throw new Error(`Permanent hazard ${move.id} has no SDK or legacy mutation interface.`);
   }
-  function runShift(ids, target, widenOnly, keepRoundabout = true, mode = "both", sideTarget = target) {
+  function runShift(ids, target, widenOnly, keepRoundabout = true, mode = "both", sideTarget = target, manualCenterlineLL = null) {
     if (!Number.isFinite(target) || target < MIN_TARGET_M || target > MAX_TARGET_M) {
       return fail(`Target gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
     }
     if (editingFlag("isEditingAllowed") === false) return fail("Editing is not allowed right now (login, area or save mode).");
     if (editingFlag("isPracticeModeOn") === true) return fail("Not available in practice mode.");
     if (editingFlag("isSnapshotModeOn") === true) return fail("Not available in snapshot mode.");
-    const plan = planShift(ids, target, widenOnly, mode, sideTarget);
+    const plan = planShift(ids, target, widenOnly, mode, sideTarget, manualCenterlineLL);
     if (plan.error) return fail(plan.error);
     if (plan.chainCount === 4 && (!Number.isFinite(sideTarget) || sideTarget < MIN_TARGET_M || sideTarget > MAX_TARGET_M)) {
       return fail(`Side gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
@@ -1115,6 +1207,11 @@
   function refreshStatus() {
     if (!state.ui) return;
     const ids = currentSelectionIds();
+    const selectionKey = ids.slice().sort((a, b) => a - b).join(",");
+    if (!state.drawingCenterline && state.manualCenterlineLL && state.manualCenterlineSelectionKey !== selectionKey) {
+      state.manualCenterlineLL = null;
+      state.manualCenterlineSelectionKey = null;
+    }
     if (!ids.length) {
       updateModeOptions(null, ids);
       setStatus("Select every segment of both carriageways or all four parallel roads, without the connecting roads.", "info");
@@ -1127,7 +1224,8 @@
       Number.isFinite(parsedGap) ? parsedGap : NaN,
       state.ui.widenOnly.checked,
       state.ui.mode.value,
-      Number.isFinite(parsedSideGap) ? parsedSideGap : NaN
+      Number.isFinite(parsedSideGap) ? parsedSideGap : NaN,
+      state.manualCenterlineLL
     );
     if (plan.error) {
       updateModeOptions(null, ids);
@@ -1144,9 +1242,10 @@
       if (rb.fixed.size) rbNote = ` ${rb.fixed.size} roundabout connection(s) will stay in place.`;
     }
     const modeNote = mode === "both" || plan.chainCount === 4 ? "" : ` Only the road on the ${plan.sides[mode].label} side will move.`;
+    const centerlineNote = plan.chainCount === 4 ? state.manualCenterlineLL ? ` Reference: drawn centerline (${state.manualCenterlineLL.length} points).` : " Reference: automatic midpoint centerline." : "";
     const gapNote = plan.chainCount === 4 ? ` Current gaps (left to right): ${plan.intervals.map((gap) => gap.avg.toFixed(1)).join(" / ")} m; target center ${parsedGap} m and sides ${parsedSideGap} m.` : ` Current gap: min ${s.min.toFixed(1)} m \xB7 avg ${s.avg.toFixed(1)} m \xB7 max ${s.max.toFixed(1)} m.`;
     setStatus(
-      `${ids.length} segments selected.${gapNote}${modeNote}${rbNote}`,
+      `${ids.length} segments selected.${gapNote}${centerlineNote}${modeNote}${rbNote}`,
       "info"
     );
   }
@@ -1156,6 +1255,11 @@
       setStatus("Select all segments of both carriageways or all four parallel roads first.", "error");
       return;
     }
+    const selectionKey = ids.slice().sort((a, b) => a - b).join(",");
+    let manualCenterline = state.manualCenterlineLL;
+    if (state.drawingCenterline || manualCenterline && state.manualCenterlineSelectionKey !== selectionKey) {
+      manualCenterline = null;
+    }
     const target = parseFloat(state.ui.gap.value);
     const sideTarget = parseFloat(state.ui.sideGap.value);
     state.settings.gap = Number.isFinite(target) ? target : state.settings.gap;
@@ -1163,9 +1267,113 @@
     state.settings.widenOnly = state.ui.widenOnly.checked;
     state.settings.keepRoundabout = state.ui.keepRb.checked;
     saveSettings();
-    const result = runShift(ids, target, state.settings.widenOnly, state.settings.keepRoundabout, state.ui.mode.value, sideTarget);
+    const result = runShift(
+      ids,
+      target,
+      state.settings.widenOnly,
+      state.settings.keepRoundabout,
+      state.ui.mode.value,
+      sideTarget,
+      manualCenterline
+    );
     setStatus(result.message, result.ok ? "ok" : "error");
     log2(result.message);
+  }
+  function stopDrawingCenterline() {
+    state.drawingCenterline = false;
+    state.centerlinePendingConversions = 0;
+    state.centerlineDrawingId++;
+    if (state.centerlinePointerHandler) {
+      document.removeEventListener("pointerdown", state.centerlinePointerHandler, true);
+      state.centerlinePointerHandler = null;
+    }
+    if (state.centerlineKeyHandler) {
+      document.removeEventListener("keydown", state.centerlineKeyHandler, true);
+      state.centerlineKeyHandler = null;
+    }
+    if (state.ui?.drawCenterline) state.ui.drawCenterline.textContent = "Draw centerline";
+  }
+  function finishDrawingCenterline(cancel = false) {
+    if (!cancel && state.centerlinePendingConversions > 0) {
+      setStatus("Finishing the centerline: waiting for the last map click to resolve.", "info");
+      return;
+    }
+    stopDrawingCenterline();
+    if (cancel) {
+      state.manualCenterlineLL = null;
+      state.manualCenterlineSelectionKey = null;
+      setStatus("Centerline drawing cancelled. Automatic midpoint centerline restored.", "info");
+      refreshStatus();
+      return;
+    }
+    if (!Array.isArray(state.manualCenterlineLL) || state.manualCenterlineLL.length < 2) {
+      state.manualCenterlineLL = null;
+      state.manualCenterlineSelectionKey = null;
+      setStatus("A centerline needs at least two map points.", "error");
+      refreshStatus();
+      return;
+    }
+    const ids = currentSelectionIds();
+    state.manualCenterlineSelectionKey = ids.slice().sort((a, b) => a - b).join(",");
+    setStatus(`Drawn centerline ready with ${state.manualCenterlineLL.length} points.`, "ok");
+    refreshStatus();
+  }
+  function startDrawingCenterline() {
+    if (state.drawingCenterline) {
+      finishDrawingCenterline(false);
+      return;
+    }
+    state.manualCenterlineLL = [];
+    state.manualCenterlineSelectionKey = null;
+    state.centerlinePendingConversions = 0;
+    state.drawingCenterline = true;
+    state.centerlineDrawingId++;
+    const drawingId = state.centerlineDrawingId;
+    let nextPointIndex = 0;
+    const pendingPoints = /* @__PURE__ */ new Map();
+    if (state.ui?.drawCenterline) state.ui.drawCenterline.textContent = "Finish centerline";
+    state.centerlinePointerHandler = async (event) => {
+      if (!state.drawingCenterline || event.target?.closest?.(".dcs-centerline-control")) return;
+      const mapElement = document.querySelector("#map") || document.querySelector(".ol-viewport") || document.querySelector("canvas");
+      if (!mapElement?.contains(event.target) && event.target !== mapElement) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const pointIndex = nextPointIndex++;
+      if (typeof state.sdk?.Map?.getLonLatFromPixel !== "function") {
+        setStatus("Map coordinate conversion is unavailable while drawing the centerline.", "error");
+        return;
+      }
+      state.centerlinePendingConversions++;
+      try {
+        const result = await state.sdk.Map.getLonLatFromPixel({ x: event.clientX, y: event.clientY });
+        if (!state.drawingCenterline || state.centerlineDrawingId !== drawingId) return;
+        const lon = Number(result?.lon ?? result?.lng);
+        const lat = Number(result?.lat);
+        if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
+        const point = [lon, lat];
+        pendingPoints.set(pointIndex, point);
+        state.manualCenterlineLL = [...pendingPoints.entries()].sort((a, b) => a[0] - b[0]).map((entry) => entry[1]);
+        setStatus(`Centerline point ${state.manualCenterlineLL.length} added. Press Enter or Finish to apply.`, "info");
+      } catch (err) {
+        log2("centerline point conversion failed", err);
+        setStatus("Could not convert that map click to a centerline point.", "error");
+      } finally {
+        state.centerlinePendingConversions = Math.max(0, state.centerlinePendingConversions - 1);
+      }
+    };
+    state.centerlineKeyHandler = (event) => {
+      if (!state.drawingCenterline) return;
+      if (event.key === "Enter") {
+        event.preventDefault();
+        finishDrawingCenterline(false);
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        finishDrawingCenterline(true);
+      }
+    };
+    document.addEventListener("pointerdown", state.centerlinePointerHandler, true);
+    document.addEventListener("keydown", state.centerlineKeyHandler, true);
+    setStatus("Click two or more map locations for the centerline. Press Enter to finish or Esc to cancel.", "info");
   }
   async function initUi() {
     const page = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
@@ -1209,6 +1417,10 @@
           <label style="font-weight:normal;"><input id="dcs-widen-only" type="checkbox"> Only widen (never pull closer)</label><br>
           <label style="font-weight:normal;"><input id="dcs-keep-rb" type="checkbox"> Don't move nodes connected to a roundabout</label>
         </div>
+        <div class="dcs-centerline-control" style="margin-bottom:8px;">
+          <button id="dcs-draw-centerline" class="dcs-centerline-control btn btn-default btn-xs" type="button">Draw centerline</button>
+          <button id="dcs-clear-centerline" class="dcs-centerline-control btn btn-default btn-xs" type="button">Use automatic centerline</button>
+        </div>
         <button id="dcs-apply" type="button" class="btn btn-primary btn-sm">Set gap</button>
         <div id="dcs-status" style="margin-top:10px;font-size:12px;line-height:1.4;"></div>
       </div>`;
@@ -1220,6 +1432,8 @@
       modeContainer: tabPane.querySelector("#dcs-mode-container"),
       widenOnly: tabPane.querySelector("#dcs-widen-only"),
       keepRb: tabPane.querySelector("#dcs-keep-rb"),
+      drawCenterline: tabPane.querySelector("#dcs-draw-centerline"),
+      clearCenterline: tabPane.querySelector("#dcs-clear-centerline"),
       apply: tabPane.querySelector("#dcs-apply"),
       status: tabPane.querySelector("#dcs-status")
     };
@@ -1228,6 +1442,14 @@
     state.ui.keepRb.addEventListener("change", () => {
       state.settings.keepRoundabout = state.ui.keepRb.checked;
       saveSettings();
+      refreshStatus();
+    });
+    state.ui.drawCenterline.addEventListener("click", startDrawingCenterline);
+    state.ui.clearCenterline.addEventListener("click", () => {
+      if (state.drawingCenterline) stopDrawingCenterline();
+      state.manualCenterlineLL = null;
+      state.manualCenterlineSelectionKey = null;
+      setStatus("Automatic midpoint centerline restored.", "info");
       refreshStatus();
     });
     state.ui.apply.addEventListener("click", onApplyClick);

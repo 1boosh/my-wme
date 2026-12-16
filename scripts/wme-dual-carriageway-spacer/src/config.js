@@ -26,6 +26,13 @@ export const state = {
   ui: null,
   selectionTimer: null,
   lastSelectionKey: '',
+  manualCenterlineLL: null,
+  manualCenterlineSelectionKey: null,
+  drawingCenterline: false,
+  centerlinePointerHandler: null,
+  centerlineKeyHandler: null,
+  centerlineDrawingId: 0,
+  centerlinePendingConversions: 0,
 };
 
 export const log = (...args) => console.log(`${SCRIPT_NAME}:`, ...args);

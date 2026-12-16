@@ -9,7 +9,15 @@
  */
 
 import { DEFAULTS, MAX_PLAUSIBLE_GAP_M, MAX_TARGET_M, MIN_TARGET_M, SCRIPT_NAME, state } from './config.js';
-import { closestPointOnPolyline, makeProjector, measureChain, shiftedXY, tangentAt } from './geometry.js';
+import {
+  closestPointOnPolyline,
+  makeProjector,
+  measureChain,
+  projectOntoPolyline,
+  resamplePolyline,
+  shiftedXY,
+  tangentAt,
+} from './geometry.js';
 import { buildChains } from './segments.js';
 import {
   canEditNode,
@@ -31,7 +39,7 @@ export function compassName(bearing) {
 // What it does: Builds the geometry plan and chose side labels and movement weights.
 // Why it exists: The UI and mutation executor must use the exact same target and chain data.
 // What problem it solves: Prevents stale or mismatched planning before an edit is attempted.
-export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = target) {
+export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = target, manualCenterlineLL = null) {
   const built = buildChains(ids);
   if (built.error) return built;
   const { chains, mergeNodes = new Set() } = built;
@@ -133,28 +141,65 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
       }
     }
 
-    const changes = intervals.map((gap, i) => {
-      const desired = i === 1 ? target : sideTarget;
-      const delta = desired - gap.avg;
-      return widenOnly && delta < 0 ? 0 : delta;
-    });
-    const offsets = [0];
-    for (const change of changes) offsets.push(offsets[offsets.length - 1] + change);
-    const meanOffset = offsets.reduce((sum, offset) => sum + offset, 0) / offsets.length;
-    for (let i = 0; i < offsets.length; i++) offsets[i] -= meanOffset;
+    // What it does: Uses one resampled reference centerline instead of cumulative interval offsets.
+    // Why it exists: Four-road gaps need one stable cross-road axis, especially through bends.
+    // What problem it solves: Prevents independent road normals and average offsets from
+    // accumulating shape distortion or changing the symmetry of the four roads.
+    let reference;
+    if (manualCenterlineLL && manualCenterlineLL.length >= 2) {
+      reference = resamplePolyline(manualCenterlineLL.map(proj.toXY), 256);
+    } else {
+      const middleLeft = resamplePolyline(xy[1], 256);
+      let middleRightRaw = xy[2];
+      // What it does: Aligns the two inner chains to the same longitudinal traversal direction.
+      // Why it exists: orderChain may reverse an otherwise parallel chain independently.
+      // What problem it solves: Prevents averaging opposite vertices into a zigzag centerline.
+      const directDistance =
+        Math.hypot(xy[1][0][0] - middleRightRaw[0][0], xy[1][0][1] - middleRightRaw[0][1]) +
+        Math.hypot(
+          xy[1][xy[1].length - 1][0] - middleRightRaw[middleRightRaw.length - 1][0],
+          xy[1][xy[1].length - 1][1] - middleRightRaw[middleRightRaw.length - 1][1]
+        );
+      const reversedDistance =
+        Math.hypot(xy[1][0][0] - middleRightRaw[middleRightRaw.length - 1][0], xy[1][0][1] - middleRightRaw[middleRightRaw.length - 1][1]) +
+        Math.hypot(
+          xy[1][xy[1].length - 1][0] - middleRightRaw[0][0],
+          xy[1][xy[1].length - 1][1] - middleRightRaw[0][1]
+        );
+      if (reversedDistance < directDistance) middleRightRaw = middleRightRaw.slice().reverse();
+      const middleRight = resamplePolyline(middleRightRaw, 256);
+      reference = middleLeft.map((point, i) => [
+        (point[0] + middleRight[i][0]) / 2,
+        (point[1] + middleRight[i][1]) / 2,
+      ]);
+    }
+    if (reference.length < 2) {
+      return { error: 'The reference centerline is too short. Draw at least two points or use automatic centerline mode.' };
+    }
 
-    const newLL = xy.map((line, chainIndex) => {
-      const shifted = line.map((point, pointIndex) => {
-        const tangent = tangentAt(line, pointIndex);
-        let normal = [-tangent[1], tangent[0]];
-        if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) normal = [-normal[0], -normal[1]];
-        return proj.toLL([
-          point[0] + normal[0] * offsets[chainIndex],
-          point[1] + normal[1] * offsets[chainIndex],
-        ]);
-      });
-      return shifted;
-    });
+    const newLL = xy.map((line, chainIndex) => line.map((point) => {
+      const projected = projectOntoPolyline(point, reference);
+      let normal = projected.normal.slice();
+      if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
+        normal = [-normal[0], -normal[1]];
+      }
+      const isLeft = chainIndex < 2;
+      const targetDistance = isLeft
+        ? (chainIndex === 0 ? sideTarget : target / 2)
+        : (chainIndex === 3 ? sideTarget : target / 2);
+      const desiredSigned = (isLeft ? -1 : 1) * targetDistance;
+      let finalSigned = desiredSigned;
+      if (widenOnly) {
+        const currentSigned = (point[0] - projected.point[0]) * normal[0]
+          + (point[1] - projected.point[1]) * normal[1];
+        const currentMagnitude = Math.abs(currentSigned);
+        finalSigned = (isLeft ? -1 : 1) * Math.max(targetDistance, currentMagnitude);
+      }
+      return proj.toLL([
+        projected.point[0] + normal[0] * finalSigned,
+        projected.point[1] + normal[1] * finalSigned,
+      ]);
+    }));
     return {
       chains: orderedChains,
       proj,
@@ -477,7 +522,7 @@ function movePermanentHazard(move, hazardApi) {
 // and can best be preserved by a final all-or-nothing preparation step.
 // What problem it solves: Prevents create/fix/delete patterns, split partial edits, and
 // invalid or loaded-out-of-sync segment mutations.
-export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = 'both', sideTarget = target) {
+export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = 'both', sideTarget = target, manualCenterlineLL = null) {
   if (!Number.isFinite(target) || target < MIN_TARGET_M || target > MAX_TARGET_M) {
     return fail(`Target gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
   }
@@ -485,7 +530,7 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
   if (editingFlag('isPracticeModeOn') === true) return fail('Not available in practice mode.');
   if (editingFlag('isSnapshotModeOn') === true) return fail('Not available in snapshot mode.');
 
-  const plan = planShift(ids, target, widenOnly, mode, sideTarget);
+  const plan = planShift(ids, target, widenOnly, mode, sideTarget, manualCenterlineLL);
   if (plan.error) return fail(plan.error);
   if (plan.chainCount === 4 && (!Number.isFinite(sideTarget) || sideTarget < MIN_TARGET_M || sideTarget > MAX_TARGET_M)) {
     return fail(`Side gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
