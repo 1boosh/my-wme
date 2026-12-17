@@ -1125,16 +1125,8 @@
       const toNew = nodeNew.get(seg.toNodeId);
       if (fromNew || toNew) {
         const xy = orig.map(plan.proj.toXY);
-        const tangentF = tangentAt(xy, 0);
-        const normalF = [-tangentF[1], tangentF[0]];
-        const tangentT = tangentAt(xy, last);
-        const normalT = [-tangentT[1], tangentT[0]];
         const dFxy = fromNew ? [plan.proj.toXY(fromNew)[0] - xy[0][0], plan.proj.toXY(fromNew)[1] - xy[0][1]] : [0, 0];
         const dTxy = toNew ? [plan.proj.toXY(toNew)[0] - xy[last][0], plan.proj.toXY(toNew)[1] - xy[last][1]] : [0, 0];
-        const fromLateral = dFxy[0] * normalF[0] + dFxy[1] * normalF[1];
-        const toLateral = dTxy[0] * normalT[0] + dTxy[1] * normalT[1];
-        const lateralDFxy = [normalF[0] * fromLateral, normalF[1] * fromLateral];
-        const lateralDTxy = [normalT[0] * toLateral, normalT[1] * toLateral];
         const cum = [0];
         for (let i = 1; i <= last; i++) {
           cum[i] = cum[i - 1] + Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]);
@@ -1142,9 +1134,13 @@
         const total = cum[last] > 0 ? cum[last] : 1;
         for (let i = 1; i < last; i++) {
           const f = cum[i] / total;
+          const tangent = tangentAt(xy, i);
+          const normal = [-tangent[1], tangent[0]];
+          const fromLateral = dFxy[0] * normal[0] + dFxy[1] * normal[1];
+          const toLateral = dTxy[0] * normal[0] + dTxy[1] * normal[1];
           const movedXY = [
-            xy[i][0] + lateralDFxy[0] * (1 - f) + lateralDTxy[0] * f,
-            xy[i][1] + lateralDFxy[1] * (1 - f) + lateralDTxy[1] * f
+            xy[i][0] + normal[0] * (fromLateral * (1 - f) + toLateral * f),
+            xy[i][1] + normal[1] * (fromLateral * (1 - f) + toLateral * f)
           ];
           coords[i] = plan.proj.toLL(movedXY);
         }
