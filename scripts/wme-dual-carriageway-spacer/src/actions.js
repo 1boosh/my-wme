@@ -29,6 +29,7 @@ import { buildChains } from './segments.js';
 import {
   canEditNode,
   connectedSegmentIds,
+  describeRoadNetwork,
   editingFlag,
   findRoundaboutNodes,
   getSegment,
@@ -36,8 +37,15 @@ import {
   hasGeometryPermission,
   unsavedCount,
 } from './sdk.js';
+import { recordLog } from './diagnostics.js';
 
 const COMPASS = ['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'];
+let operationSequence = 0;
+let activeOperationId = null;
+
+function traceOperation(event, details = {}, level = 'info') {
+  recordLog(event, { operationId: activeOperationId, ...details }, level);
+}
 
 export function compassName(bearing) {
   return COMPASS[Math.round((((bearing % 360) + 360) % 360) / 45) % 8];
@@ -241,6 +249,8 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
 }
 
 function fail(message) {
+  traceOperation('operation.failed', { message }, 'error');
+  activeOperationId = null;
   return { ok: false, message };
 }
 
@@ -633,6 +643,17 @@ function movePermanentHazard(move, hazardApi) {
 // What problem it solves: Prevents create/fix/delete patterns, split partial edits, and
 // invalid or loaded-out-of-sync segment mutations.
 export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = 'both', sideTarget = target, manualCenterlineLL = null) {
+  activeOperationId = `dcs-${Date.now()}-${++operationSequence}`;
+  traceOperation('operation.started', {
+    selectedSegmentIds: [...ids],
+    targetGapM: target,
+    sideGapM: sideTarget,
+    mode,
+    widenOnly,
+    keepRoundabout,
+    manualCenterline: manualCenterlineLL,
+    roadNetwork: describeRoadNetwork(ids),
+  });
   if (!Number.isFinite(target) || target < MIN_TARGET_M || target > MAX_TARGET_M) {
     return fail(`Target gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
   }
@@ -642,6 +663,15 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
 
   const plan = planShift(ids, target, widenOnly, mode, sideTarget, manualCenterlineLL);
   if (plan.error) return fail(plan.error);
+  traceOperation('operation.plan-created', {
+    chainCount: plan.chainCount,
+    chains: plan.chains.map((chain) => chain.order.map((segment) => segment.id)),
+    stats: plan.stats,
+    intervals: plan.intervals?.map((gap) => ({ min: gap.min, avg: gap.avg, max: gap.max })) ?? null,
+    sides: plan.sides,
+    mode: plan.mode,
+    usedLine: !!plan.usedLine,
+  });
   if (plan.chainCount === 4 && (!Number.isFinite(sideTarget) || sideTarget < MIN_TARGET_M || sideTarget > MAX_TARGET_M)) {
     return fail(`Side gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
   }
@@ -655,6 +685,9 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
     }
     for (const nid of rb.fixed) fixedNodes.add(nid);
   }
+  traceOperation('operation.junctions-resolved', {
+    fixedRoundaboutNodeIds: [...fixedNodes],
+  });
 
   // What it does: Resolves one coordinate per node shared by multiple planned chains.
   // Why it exists: Independently offset chains can otherwise propose conflicting coordinates for one WME node.
@@ -816,6 +849,11 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
       affected.set(sid, seg);
     }
   }
+  traceOperation('operation.connected-roads-resolved', {
+    movedNodeIds: [...nodeNew.keys()],
+    connectedSegmentIds: [...affected.keys()],
+    roadNetwork: describeRoadNetwork([...selected]),
+  });
 
   const denied = [];
   for (const sid of [...selected, ...affected.keys()]) {
@@ -933,6 +971,16 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
     if (id == null) continue;
     hazardMoves.push({ hazard, id, geometry: translated, isSchoolZone });
   }
+  traceOperation('operation.mutations-prepared', {
+    nodeGeometryChanges: [...nodeNew].map(([nodeId, coordinates]) => ({ nodeId, coordinates })),
+    segmentGeometryChanges: [...geoms].map(([segmentId, coordinates]) => ({ segmentId, coordinates })),
+    connectedSegmentIds: [...affected.keys()],
+    permanentHazards: hazardMoves.map((move) => ({
+      id: move.id,
+      isSchoolZone: move.isSchoolZone,
+      geometry: move.geometry,
+    })),
+  });
 
   const description = plan.chainCount === 4
     ? `Set four-road gaps to ${target} m center and ${sideTarget} m sides`
@@ -943,6 +991,10 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
       : (fn) => fn();
 
   const before = unsavedCount();
+  traceOperation('operation.transaction-started', {
+    description,
+    unsavedChangesBefore: before,
+  });
   try {
     run(() => {
       for (const [nodeId, coordinates] of nodeNew) {
@@ -963,10 +1015,12 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
     });
   } catch (err) {
     console.error(`${SCRIPT_NAME}: edit failed`, err);
+    traceOperation('operation.transaction-failed', { error: err }, 'error');
     return fail(`The edit failed part-way (${err?.message ?? err}). Please check Undo before continuing.`);
   }
 
   const after = unsavedCount();
+  traceOperation('operation.transaction-finished', { unsavedChangesAfter: after });
   if (before !== null && after !== null && after === before) {
     return fail('WME did not register any change, so nothing was moved. Try again once the map settles.');
   }
@@ -975,7 +1029,7 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
   const completionMessage = plan.chainCount === 4
     ? `Done: center gap ${plan.intervals[1].avg.toFixed(1)} m → ${widenOnly ? 'at least ' : ''}${target} m; side gaps ${plan.intervals[0].avg.toFixed(1)} / ${plan.intervals[2].avg.toFixed(1)} m → ${widenOnly ? 'at least ' : ''}${sideTarget} m. `
     : `Done: gap was ${s.min.toFixed(1)}–${s.max.toFixed(1)} m (avg ${s.avg.toFixed(1)}) → ${widenOnly ? 'at least ' : ''}${target} m. `;
-  return {
+  const result = {
     ok: true,
     message:
       completionMessage +
@@ -987,4 +1041,15 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
         ? ` Only the road on the ${plan.sides[plan.mode].label} side was moved; the other road was left untouched.`
         : ''),
   };
+  traceOperation('operation.completed', {
+    result: result.message,
+    movedNodeIds: [...nodeNew.keys()],
+    reshapedSegmentIds: [...geoms.keys()],
+    connectedSegmentIds: [...affected.keys()],
+    permanentHazardIds: hazardMoves.map((move) => move.id),
+    unsavedChangesBefore: before,
+    unsavedChangesAfter: after,
+  });
+  activeOperationId = null;
+  return result;
 }

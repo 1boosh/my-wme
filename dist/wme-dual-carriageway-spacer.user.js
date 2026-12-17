@@ -70,10 +70,77 @@
         ui: null,
         selectionTimer: null,
         lastSelectionKey: "",
+        lastLoggedSelectionKey: null,
         manualCenterlineLL: null,
         drawingCenterline: false
       };
       log2 = (...args) => console.log(`${SCRIPT_NAME}:`, ...args);
+    }
+  });
+
+  // scripts/wme-dual-carriageway-spacer/src/diagnostics.js
+  function normalize(value, seen = /* @__PURE__ */ new WeakSet()) {
+    if (value instanceof Error) {
+      return { name: value.name, message: value.message, stack: value.stack };
+    }
+    if (value === null || typeof value !== "object") return value;
+    if (seen.has(value)) return "[Circular]";
+    seen.add(value);
+    if (Array.isArray(value)) return value.map((item) => normalize(item, seen));
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, normalize(item, seen)])
+    );
+  }
+  function recordLog(event, details = {}, level = "info") {
+    const entry = {
+      sequence: ++sequence,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      level,
+      event,
+      details: normalize(details)
+    };
+    entries.push(entry);
+    if (entries.length > MAX_ENTRIES) {
+      entries.shift();
+      droppedEntries++;
+    }
+    return entry;
+  }
+  function serializeLog() {
+    return JSON.stringify({
+      format: "wme-dual-carriageway-spacer-diagnostics",
+      version: 1,
+      exportedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      droppedEntries,
+      entries
+    }, null, 2);
+  }
+  async function copyLogToClipboard() {
+    recordLog("diagnostic-log.copy-requested");
+    const text = serializeLog();
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return entries.length;
+    }
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const copied = document.execCommand("copy");
+    textarea.remove();
+    if (!copied) throw new Error("Clipboard access is unavailable.");
+    return entries.length;
+  }
+  var MAX_ENTRIES, entries, droppedEntries, sequence;
+  var init_diagnostics = __esm({
+    "scripts/wme-dual-carriageway-spacer/src/diagnostics.js"() {
+      MAX_ENTRIES = 5e3;
+      entries = [];
+      droppedEntries = 0;
+      sequence = 0;
     }
   });
 
@@ -135,6 +202,43 @@
       log2("getAll fallback failed", err);
     }
     return [...connected];
+  }
+  function describeRoadNetwork(selectedIds) {
+    const selected = new Set(selectedIds);
+    const connectedByNode = [];
+    const involved = new Set(selected);
+    for (const id of selected) {
+      const segment = getSegment(id);
+      if (!segment) continue;
+      for (const nodeId of [segment.fromNodeId, segment.toNodeId]) {
+        if (nodeId == null) continue;
+        const segmentIds = connectedSegmentIds(nodeId);
+        connectedByNode.push({ nodeId, segmentIds });
+        for (const connectedId of segmentIds) involved.add(connectedId);
+      }
+    }
+    const segments = [...involved].map((id) => {
+      const segment = getSegment(id);
+      if (!segment) return { id, selected: selected.has(id), loaded: false };
+      return {
+        id: segment.id,
+        selected: selected.has(id),
+        loaded: true,
+        fromNodeId: segment.fromNodeId,
+        toNodeId: segment.toNodeId,
+        roadType: segment.roadType,
+        roadTypeId: segment.roadTypeId,
+        streetId: segment.streetId,
+        name: segment.name,
+        streetName: segment.streetName,
+        lockRank: segment.lockRank,
+        isToll: segment.isToll,
+        isPrivate: segment.isPrivate,
+        junctionId: segment.junctionId,
+        geometry: segment.geometry?.coordinates?.map((coordinate) => coordinate.slice()) ?? null
+      };
+    });
+    return { selectedSegmentIds: [...selected], connectedByNode, segments };
   }
   function hasGeometryPermission(segmentId) {
     try {
@@ -264,6 +368,7 @@
   var init_sdk = __esm({
     "scripts/wme-dual-carriageway-spacer/src/sdk.js"() {
       init_config();
+      init_diagnostics();
     }
   });
 
@@ -661,6 +766,9 @@
   });
 
   // scripts/wme-dual-carriageway-spacer/src/actions.js
+  function traceOperation(event, details = {}, level = "info") {
+    recordLog(event, { operationId: activeOperationId, ...details }, level);
+  }
   function compassName(bearing) {
     return COMPASS[Math.round((bearing % 360 + 360) % 360 / 45) % 8];
   }
@@ -842,6 +950,8 @@
     return { chains, proj, stats, newLL, sides, weights, mode: chosen, chainCount: 2, mergeNodes };
   }
   function fail(message) {
+    traceOperation("operation.failed", { message }, "error");
+    activeOperationId = null;
     return { ok: false, message };
   }
   function cross2(a, b) {
@@ -1172,6 +1282,17 @@
     throw new Error(`Permanent hazard ${move.id} has no SDK or legacy mutation interface.`);
   }
   function runShift(ids, target, widenOnly, keepRoundabout = true, mode = "both", sideTarget = target, manualCenterlineLL = null) {
+    activeOperationId = `dcs-${Date.now()}-${++operationSequence}`;
+    traceOperation("operation.started", {
+      selectedSegmentIds: [...ids],
+      targetGapM: target,
+      sideGapM: sideTarget,
+      mode,
+      widenOnly,
+      keepRoundabout,
+      manualCenterline: manualCenterlineLL,
+      roadNetwork: describeRoadNetwork(ids)
+    });
     if (!Number.isFinite(target) || target < MIN_TARGET_M || target > MAX_TARGET_M) {
       return fail(`Target gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
     }
@@ -1180,6 +1301,15 @@
     if (editingFlag("isSnapshotModeOn") === true) return fail("Not available in snapshot mode.");
     const plan = planShift(ids, target, widenOnly, mode, sideTarget, manualCenterlineLL);
     if (plan.error) return fail(plan.error);
+    traceOperation("operation.plan-created", {
+      chainCount: plan.chainCount,
+      chains: plan.chains.map((chain) => chain.order.map((segment) => segment.id)),
+      stats: plan.stats,
+      intervals: plan.intervals?.map((gap) => ({ min: gap.min, avg: gap.avg, max: gap.max })) ?? null,
+      sides: plan.sides,
+      mode: plan.mode,
+      usedLine: !!plan.usedLine
+    });
     if (plan.chainCount === 4 && (!Number.isFinite(sideTarget) || sideTarget < MIN_TARGET_M || sideTarget > MAX_TARGET_M)) {
       return fail(`Side gap must be between ${MIN_TARGET_M} and ${MAX_TARGET_M} metres.`);
     }
@@ -1192,6 +1322,9 @@
       }
       for (const nid of rb.fixed) fixedNodes.add(nid);
     }
+    traceOperation("operation.junctions-resolved", {
+      fixedRoundaboutNodeIds: [...fixedNodes]
+    });
     const nodeRefs = /* @__PURE__ */ new Map();
     plan.chains.forEach((chain, ci) => {
       chain.nodeIdx.forEach((idx, nid) => {
@@ -1324,6 +1457,11 @@
         affected.set(sid, seg);
       }
     }
+    traceOperation("operation.connected-roads-resolved", {
+      movedNodeIds: [...nodeNew.keys()],
+      connectedSegmentIds: [...affected.keys()],
+      roadNetwork: describeRoadNetwork([...selected])
+    });
     const denied = [];
     for (const sid of [...selected, ...affected.keys()]) {
       if (!hasGeometryPermission(sid)) denied.push(sid);
@@ -1420,9 +1558,23 @@
       if (id == null) continue;
       hazardMoves.push({ hazard, id, geometry: translated, isSchoolZone });
     }
+    traceOperation("operation.mutations-prepared", {
+      nodeGeometryChanges: [...nodeNew].map(([nodeId, coordinates]) => ({ nodeId, coordinates })),
+      segmentGeometryChanges: [...geoms].map(([segmentId, coordinates]) => ({ segmentId, coordinates })),
+      connectedSegmentIds: [...affected.keys()],
+      permanentHazards: hazardMoves.map((move) => ({
+        id: move.id,
+        isSchoolZone: move.isSchoolZone,
+        geometry: move.geometry
+      }))
+    });
     const description = plan.chainCount === 4 ? `Set four-road gaps to ${target} m center and ${sideTarget} m sides` : `Set carriageway gap to ${target} m`;
     const run = typeof state.sdk.Editing.doActions === "function" ? (fn) => state.sdk.Editing.doActions(fn, description) : (fn) => fn();
     const before = unsavedCount();
+    traceOperation("operation.transaction-started", {
+      description,
+      unsavedChangesBefore: before
+    });
     try {
       run(() => {
         for (const [nodeId, coordinates] of nodeNew) {
@@ -1440,27 +1592,43 @@
       });
     } catch (err) {
       console.error(`${SCRIPT_NAME}: edit failed`, err);
+      traceOperation("operation.transaction-failed", { error: err }, "error");
       return fail(`The edit failed part-way (${err?.message ?? err}). Please check Undo before continuing.`);
     }
     const after = unsavedCount();
+    traceOperation("operation.transaction-finished", { unsavedChangesAfter: after });
     if (before !== null && after !== null && after === before) {
       return fail("WME did not register any change, so nothing was moved. Try again once the map settles.");
     }
     const s = plan.stats;
     const completionMessage = plan.chainCount === 4 ? `Done: center gap ${plan.intervals[1].avg.toFixed(1)} m \u2192 ${widenOnly ? "at least " : ""}${target} m; side gaps ${plan.intervals[0].avg.toFixed(1)} / ${plan.intervals[2].avg.toFixed(1)} m \u2192 ${widenOnly ? "at least " : ""}${sideTarget} m. ` : `Done: gap was ${s.min.toFixed(1)}\u2013${s.max.toFixed(1)} m (avg ${s.avg.toFixed(1)}) \u2192 ${widenOnly ? "at least " : ""}${target} m. `;
-    return {
+    const result = {
       ok: true,
       message: completionMessage + `${nodeNew.size} nodes moved, ${ids.length} segments reshaped, ${affected.size} connected road(s) adjusted.` + (fixedNodes.size ? ` ${fixedNodes.size} roundabout connection node(s) left in place - adjust them by hand.` : "") + (plan.mode !== "both" ? ` Only the road on the ${plan.sides[plan.mode].label} side was moved; the other road was left untouched.` : "")
     };
+    traceOperation("operation.completed", {
+      result: result.message,
+      movedNodeIds: [...nodeNew.keys()],
+      reshapedSegmentIds: [...geoms.keys()],
+      connectedSegmentIds: [...affected.keys()],
+      permanentHazardIds: hazardMoves.map((move) => move.id),
+      unsavedChangesBefore: before,
+      unsavedChangesAfter: after
+    });
+    activeOperationId = null;
+    return result;
   }
-  var COMPASS;
+  var COMPASS, operationSequence, activeOperationId;
   var init_actions = __esm({
     "scripts/wme-dual-carriageway-spacer/src/actions.js"() {
       init_config();
       init_geometry();
       init_segments();
       init_sdk();
+      init_diagnostics();
       COMPASS = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"];
+      operationSequence = 0;
+      activeOperationId = null;
     }
   });
 
@@ -1505,6 +1673,11 @@
   function refreshStatus() {
     if (!state.ui) return;
     const ids = currentSelectionIds();
+    const selectionKey = ids.slice().sort((a, b) => a - b).join(",");
+    if (selectionKey !== state.lastLoggedSelectionKey) {
+      state.lastLoggedSelectionKey = selectionKey;
+      recordLog("selection.changed", describeRoadNetwork(ids));
+    }
     updateLineButtons();
     if (state.drawingCenterline) {
       setStatus("Drawing: click to add points, drag to pan the map, double-click to finish. Esc cancels.", "info");
@@ -1525,6 +1698,18 @@
       Number.isFinite(parsedSideGap) ? parsedSideGap : NaN,
       state.manualCenterlineLL
     );
+    recordLog("status.plan-evaluated", {
+      selectedSegmentIds: ids,
+      targetGapM: parsedGap,
+      sideGapM: parsedSideGap,
+      mode: state.ui.mode.value,
+      widenOnly: state.ui.widenOnly.checked,
+      keepRoundabout: state.ui.keepRb.checked,
+      manualCenterline: state.manualCenterlineLL,
+      error: plan.error || null,
+      chainCount: plan.chainCount ?? null,
+      gapsM: plan.intervals?.map((gap) => gap.avg) ?? plan.stats ?? null
+    });
     if (plan.error) {
       updateModeOptions(null, ids);
       setStatus(plan.error, "error");
@@ -1550,6 +1735,17 @@
   }
   function onApplyClick() {
     const ids = currentSelectionIds();
+    recordLog("user.apply-clicked", {
+      settings: {
+        targetGapM: state.ui.gap.value,
+        sideGapM: state.ui.sideGap.value,
+        mode: state.ui.mode.value,
+        widenOnly: state.ui.widenOnly.checked,
+        keepRoundabout: state.ui.keepRb.checked,
+        manualCenterline: state.manualCenterlineLL
+      },
+      roadNetwork: describeRoadNetwork(ids)
+    });
     if (!ids.length) {
       setStatus("Select all segments of both carriageways or all four parallel roads first.", "error");
       return;
@@ -1600,6 +1796,7 @@
   }
   async function startDrawingCenterline() {
     if (state.drawingCenterline) return;
+    recordLog("user.centerline-drawing-started");
     state.drawingCenterline = true;
     state.ui.drawCenterline.blur();
     refreshStatus();
@@ -1609,6 +1806,7 @@
       const coordinates = (line?.coordinates || line?.geometry?.coordinates || []).map((c) => [c[0], c[1]]);
       if (coordinates.length >= 2) {
         state.manualCenterlineLL = coordinates;
+        recordLog("user.centerline-drawn", { coordinates });
         showDrawnLine();
       } else {
         failure = "A line needs at least two points.";
@@ -1616,6 +1814,7 @@
     } catch (err) {
       const cancelled = state.sdk.Errors?.InvalidStateError && err instanceof state.sdk.Errors.InvalidStateError;
       log2("line drawing ended without a line", err);
+      recordLog("centerline.drawing-ended-without-line", { cancelled: !!cancelled, error: err }, cancelled ? "info" : "error");
       if (!cancelled) failure = `Could not draw the line (${err?.message ?? err}).`;
     } finally {
       state.drawingCenterline = false;
@@ -1624,6 +1823,7 @@
     }
   }
   function clearDrawnLine() {
+    recordLog("user.centerline-cleared", { previousCoordinates: state.manualCenterlineLL });
     state.manualCenterlineLL = null;
     showDrawnLine();
     refreshStatus();
@@ -1673,6 +1873,7 @@
         <div style="margin-bottom:8px;">
           <button id="dcs-draw-centerline" class="btn btn-default btn-xs" type="button">Draw line</button>
           <button id="dcs-clear-centerline" class="btn btn-default btn-xs" type="button">Clear line</button>
+          <button id="dcs-copy-log" class="btn btn-default btn-xs" type="button">Copy diagnostic log</button>
         </div>
         <button id="dcs-apply" type="button" class="btn btn-primary btn-sm">Set gap</button>
         <div id="dcs-status" style="margin-top:10px;font-size:12px;line-height:1.4;"></div>
@@ -1687,18 +1888,30 @@
       keepRb: tabPane.querySelector("#dcs-keep-rb"),
       drawCenterline: tabPane.querySelector("#dcs-draw-centerline"),
       clearCenterline: tabPane.querySelector("#dcs-clear-centerline"),
+      copyLog: tabPane.querySelector("#dcs-copy-log"),
       apply: tabPane.querySelector("#dcs-apply"),
       status: tabPane.querySelector("#dcs-status")
     };
+    recordLog("ui.initialized", { settings: { ...state.settings } });
     state.ui.widenOnly.checked = !!state.settings.widenOnly;
     state.ui.keepRb.checked = !!state.settings.keepRoundabout;
     state.ui.keepRb.addEventListener("change", () => {
+      recordLog("user.setting-changed", { setting: "keepRoundabout", value: state.ui.keepRb.checked });
       state.settings.keepRoundabout = state.ui.keepRb.checked;
       saveSettings();
       refreshStatus();
     });
     state.ui.drawCenterline.addEventListener("click", startDrawingCenterline);
     state.ui.clearCenterline.addEventListener("click", clearDrawnLine);
+    state.ui.copyLog.addEventListener("click", async () => {
+      try {
+        const count = await copyLogToClipboard();
+        setStatus(`Diagnostic log copied (${count} entries).`, "ok");
+      } catch (err) {
+        recordLog("diagnostic-log.copy-failed", { error: err }, "error");
+        setStatus(`Could not copy the log (${err?.message ?? err}).`, "error");
+      }
+    });
     try {
       state.sdk.Map.addLayer({
         layerName: LINE_LAYER,
@@ -1708,10 +1921,22 @@
       log2("could not add the drawn line layer", err);
     }
     state.ui.apply.addEventListener("click", onApplyClick);
-    state.ui.gap.addEventListener("change", refreshStatus);
-    state.ui.sideGap.addEventListener("change", refreshStatus);
-    state.ui.widenOnly.addEventListener("change", refreshStatus);
-    state.ui.mode.addEventListener("change", refreshStatus);
+    state.ui.gap.addEventListener("change", () => {
+      recordLog("user.setting-changed", { setting: "targetGapM", value: state.ui.gap.value });
+      refreshStatus();
+    });
+    state.ui.sideGap.addEventListener("change", () => {
+      recordLog("user.setting-changed", { setting: "sideGapM", value: state.ui.sideGap.value });
+      refreshStatus();
+    });
+    state.ui.widenOnly.addEventListener("change", () => {
+      recordLog("user.setting-changed", { setting: "widenOnly", value: state.ui.widenOnly.checked });
+      refreshStatus();
+    });
+    state.ui.mode.addEventListener("change", () => {
+      recordLog("user.setting-changed", { setting: "mode", value: state.ui.mode.value });
+      refreshStatus();
+    });
     state.sdk.Events.on({
       eventName: "wme-selection-changed",
       eventHandler: () => {
@@ -1727,6 +1952,7 @@
       init_config();
       init_sdk();
       init_actions();
+      init_diagnostics();
     }
   });
 
@@ -1734,6 +1960,7 @@
   async function bootstrap() {
     if (state.bootstrapped || state.bootstrapping) return;
     state.bootstrapping = true;
+    recordLog("bootstrap.started");
     try {
       const page = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
       const W = page?.W || (typeof window !== "undefined" ? window.W : void 0);
@@ -1754,10 +1981,13 @@
         await state.sdk.Events.once({ eventName: "wme-ready" });
       }
       loadSettings();
+      recordLog("bootstrap.sdk-ready", { userscriptReady, sdkReady: stateFlag("isReady") });
       await initUi();
       state.bootstrapped = true;
+      recordLog("bootstrap.completed");
     } catch (err) {
       console.error(`${SCRIPT_NAME}: bootstrap failed`, err);
+      recordLog("bootstrap.failed", { error: err }, "error");
     } finally {
       state.bootstrapping = false;
     }
@@ -1767,9 +1997,11 @@
     const W = page?.W || (typeof window !== "undefined" ? window.W : void 0);
     const ready = W?.userscripts?.state?.isReady === true || stateFlag("isReady");
     if (typeof page.getWmeSdk === "function" && (ready || page.SDK_INITIALIZED)) {
+      recordLog("bootstrap.readiness-detected", { ready, sdkInitialized: !!page.SDK_INITIALIZED });
       if (page.SDK_INITIALIZED) {
         page.SDK_INITIALIZED.then(bootstrap).catch((err) => {
           console.error(`${SCRIPT_NAME}: SDK initialization failed`, err);
+          recordLog("bootstrap.sdk-initialization-failed", { error: err }, "error");
         });
       } else {
         bootstrap();
@@ -1784,6 +2016,7 @@
       init_config();
       init_sdk();
       init_ui();
+      init_diagnostics();
     }
   });
 
@@ -1791,7 +2024,12 @@
   var require_main = __commonJS({
     "scripts/wme-dual-carriageway-spacer/src/main.js"() {
       init_bootstrap();
+      init_diagnostics();
       console.log("[WME Dual Carriageway Spacer] Bundle loaded");
+      recordLog("script.bundle-loaded", {
+        page: window.location.href,
+        userAgent: navigator.userAgent
+      });
       waitForSdk();
     }
   });

@@ -9,5 +9,11 @@ console.log('[WME Dual Carriageway Spacer] Bundle loaded');
  */
 
 import { waitForSdk } from './bootstrap.js';
+import { recordLog } from './diagnostics.js';
+
+recordLog('script.bundle-loaded', {
+  page: window.location.href,
+  userAgent: navigator.userAgent,
+});
 
 waitForSdk();

@@ -9,8 +9,9 @@
 
 import { log, saveSettings, state } from './config.js';
 import { LINE_LAYER, SCRIPT_ID, SCRIPT_NAME, MIN_TARGET_M, MAX_TARGET_M } from './config.js';
-import { findRoundaboutNodes } from './sdk.js';
+import { describeRoadNetwork, findRoundaboutNodes } from './sdk.js';
 import { planShift, runShift } from './actions.js';
+import { copyLogToClipboard, recordLog } from './diagnostics.js';
 
 function setStatus(text, kind) {
   if (!state.ui) return;
@@ -55,6 +56,11 @@ function updateModeOptions(plan, ids) {
 function refreshStatus() {
   if (!state.ui) return;
   const ids = currentSelectionIds();
+  const selectionKey = ids.slice().sort((a, b) => a - b).join(',');
+  if (selectionKey !== state.lastLoggedSelectionKey) {
+    state.lastLoggedSelectionKey = selectionKey;
+    recordLog('selection.changed', describeRoadNetwork(ids));
+  }
   updateLineButtons();
   if (state.drawingCenterline) {
     setStatus('Drawing: click to add points, drag to pan the map, double-click to finish. Esc cancels.', 'info');
@@ -75,6 +81,18 @@ function refreshStatus() {
     Number.isFinite(parsedSideGap) ? parsedSideGap : NaN,
     state.manualCenterlineLL
   );
+  recordLog('status.plan-evaluated', {
+    selectedSegmentIds: ids,
+    targetGapM: parsedGap,
+    sideGapM: parsedSideGap,
+    mode: state.ui.mode.value,
+    widenOnly: state.ui.widenOnly.checked,
+    keepRoundabout: state.ui.keepRb.checked,
+    manualCenterline: state.manualCenterlineLL,
+    error: plan.error || null,
+    chainCount: plan.chainCount ?? null,
+    gapsM: plan.intervals?.map((gap) => gap.avg) ?? plan.stats ?? null,
+  });
   if (plan.error) {
     updateModeOptions(null, ids);
     setStatus(plan.error, 'error');
@@ -107,6 +125,17 @@ function refreshStatus() {
 
 function onApplyClick() {
   const ids = currentSelectionIds();
+  recordLog('user.apply-clicked', {
+    settings: {
+      targetGapM: state.ui.gap.value,
+      sideGapM: state.ui.sideGap.value,
+      mode: state.ui.mode.value,
+      widenOnly: state.ui.widenOnly.checked,
+      keepRoundabout: state.ui.keepRb.checked,
+      manualCenterline: state.manualCenterlineLL,
+    },
+    roadNetwork: describeRoadNetwork(ids),
+  });
   if (!ids.length) {
     setStatus('Select all segments of both carriageways or all four parallel roads first.', 'error');
     return;
@@ -160,6 +189,7 @@ function updateLineButtons() {
 
 async function startDrawingCenterline() {
   if (state.drawingCenterline) return;
+  recordLog('user.centerline-drawing-started');
   state.drawingCenterline = true;
   state.ui.drawCenterline.blur();
   refreshStatus();
@@ -170,6 +200,7 @@ async function startDrawingCenterline() {
     const coordinates = (line?.coordinates || line?.geometry?.coordinates || []).map((c) => [c[0], c[1]]);
     if (coordinates.length >= 2) {
       state.manualCenterlineLL = coordinates;
+      recordLog('user.centerline-drawn', { coordinates });
       showDrawnLine();
     } else {
       failure = 'A line needs at least two points.';
@@ -177,6 +208,7 @@ async function startDrawingCenterline() {
   } catch (err) {
     const cancelled = state.sdk.Errors?.InvalidStateError && err instanceof state.sdk.Errors.InvalidStateError;
     log('line drawing ended without a line', err);
+    recordLog('centerline.drawing-ended-without-line', { cancelled: !!cancelled, error: err }, cancelled ? 'info' : 'error');
     if (!cancelled) failure = `Could not draw the line (${err?.message ?? err}).`;
   } finally {
     state.drawingCenterline = false;
@@ -186,6 +218,7 @@ async function startDrawingCenterline() {
 }
 
 function clearDrawnLine() {
+  recordLog('user.centerline-cleared', { previousCoordinates: state.manualCenterlineLL });
   state.manualCenterlineLL = null;
   showDrawnLine();
   refreshStatus();
@@ -236,6 +269,7 @@ async function initUi() {
         <div style="margin-bottom:8px;">
           <button id="dcs-draw-centerline" class="btn btn-default btn-xs" type="button">Draw line</button>
           <button id="dcs-clear-centerline" class="btn btn-default btn-xs" type="button">Clear line</button>
+          <button id="dcs-copy-log" class="btn btn-default btn-xs" type="button">Copy diagnostic log</button>
         </div>
         <button id="dcs-apply" type="button" class="btn btn-primary btn-sm">Set gap</button>
         <div id="dcs-status" style="margin-top:10px;font-size:12px;line-height:1.4;"></div>
@@ -250,18 +284,33 @@ async function initUi() {
     keepRb: tabPane.querySelector('#dcs-keep-rb'),
     drawCenterline: tabPane.querySelector('#dcs-draw-centerline'),
     clearCenterline: tabPane.querySelector('#dcs-clear-centerline'),
+    copyLog: tabPane.querySelector('#dcs-copy-log'),
     apply: tabPane.querySelector('#dcs-apply'),
     status: tabPane.querySelector('#dcs-status'),
   };
+  recordLog('ui.initialized', { settings: { ...state.settings } });
   state.ui.widenOnly.checked = !!state.settings.widenOnly;
   state.ui.keepRb.checked = !!state.settings.keepRoundabout;
   state.ui.keepRb.addEventListener('change', () => {
+    recordLog('user.setting-changed', { setting: 'keepRoundabout', value: state.ui.keepRb.checked });
     state.settings.keepRoundabout = state.ui.keepRb.checked;
     saveSettings();
     refreshStatus();
   });
   state.ui.drawCenterline.addEventListener('click', startDrawingCenterline);
   state.ui.clearCenterline.addEventListener('click', clearDrawnLine);
+  // What it does: Logs the copy request and copies the complete support log through one sidebar button.
+  // Why it exists: Users need a simple handoff path that includes session events and road geometry.
+  // What problem it solves: Avoids incomplete console screenshots or manually reconstructed bug reports.
+  state.ui.copyLog.addEventListener('click', async () => {
+    try {
+      const count = await copyLogToClipboard();
+      setStatus(`Diagnostic log copied (${count} entries).`, 'ok');
+    } catch (err) {
+      recordLog('diagnostic-log.copy-failed', { error: err }, 'error');
+      setStatus(`Could not copy the log (${err?.message ?? err}).`, 'error');
+    }
+  });
   try {
     state.sdk.Map.addLayer({
       layerName: LINE_LAYER,
@@ -271,10 +320,22 @@ async function initUi() {
     log('could not add the drawn line layer', err);
   }
   state.ui.apply.addEventListener('click', onApplyClick);
-  state.ui.gap.addEventListener('change', refreshStatus);
-  state.ui.sideGap.addEventListener('change', refreshStatus);
-  state.ui.widenOnly.addEventListener('change', refreshStatus);
-  state.ui.mode.addEventListener('change', refreshStatus);
+  state.ui.gap.addEventListener('change', () => {
+    recordLog('user.setting-changed', { setting: 'targetGapM', value: state.ui.gap.value });
+    refreshStatus();
+  });
+  state.ui.sideGap.addEventListener('change', () => {
+    recordLog('user.setting-changed', { setting: 'sideGapM', value: state.ui.sideGap.value });
+    refreshStatus();
+  });
+  state.ui.widenOnly.addEventListener('change', () => {
+    recordLog('user.setting-changed', { setting: 'widenOnly', value: state.ui.widenOnly.checked });
+    refreshStatus();
+  });
+  state.ui.mode.addEventListener('change', () => {
+    recordLog('user.setting-changed', { setting: 'mode', value: state.ui.mode.value });
+    refreshStatus();
+  });
   state.sdk.Events.on({
     eventName: 'wme-selection-changed',
     eventHandler: () => {
