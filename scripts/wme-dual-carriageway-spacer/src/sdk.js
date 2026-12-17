@@ -56,19 +56,25 @@ export function getNode(nodeId) {
 
 export function connectedSegmentIds(nodeId) {
   const node = getNode(nodeId);
-  if (node && Array.isArray(node.connectedSegmentIds)) return node.connectedSegmentIds.slice();
+  // What it does: Merges the node's SDK connection list with every loaded segment endpoint.
+  // Why it exists: SDK node connections can be incomplete while adjacent segments are loaded.
+  // What problem it solves: Prevents moving a node while leaving a connected road endpoint behind.
+  const connected = new Set(
+    node && Array.isArray(node.connectedSegmentIds) ? node.connectedSegmentIds : []
+  );
   try {
     const getAll = state.sdk.DataModel.Segments.getAll;
     if (typeof getAll === 'function') {
-      return getAll
-        .call(state.sdk.DataModel.Segments)
-        .filter((s) => s.fromNodeId === nodeId || s.toNodeId === nodeId)
-        .map((s) => s.id);
+      for (const segment of getAll.call(state.sdk.DataModel.Segments)) {
+        if (segment.fromNodeId === nodeId || segment.toNodeId === nodeId) {
+          connected.add(segment.id);
+        }
+      }
     }
   } catch (err) {
     log('getAll fallback failed', err);
   }
-  return [];
+  return [...connected];
 }
 
 export function hasGeometryPermission(segmentId) {

@@ -119,16 +119,22 @@
   }
   function connectedSegmentIds(nodeId) {
     const node = getNode(nodeId);
-    if (node && Array.isArray(node.connectedSegmentIds)) return node.connectedSegmentIds.slice();
+    const connected = new Set(
+      node && Array.isArray(node.connectedSegmentIds) ? node.connectedSegmentIds : []
+    );
     try {
       const getAll = state.sdk.DataModel.Segments.getAll;
       if (typeof getAll === "function") {
-        return getAll.call(state.sdk.DataModel.Segments).filter((s) => s.fromNodeId === nodeId || s.toNodeId === nodeId).map((s) => s.id);
+        for (const segment of getAll.call(state.sdk.DataModel.Segments)) {
+          if (segment.fromNodeId === nodeId || segment.toNodeId === nodeId) {
+            connected.add(segment.id);
+          }
+        }
       }
     } catch (err) {
       log2("getAll fallback failed", err);
     }
-    return [];
+    return [...connected];
   }
   function hasGeometryPermission(segmentId) {
     try {
