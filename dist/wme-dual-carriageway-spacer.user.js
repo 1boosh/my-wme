@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME Dual Carriageway Spacer
 // @namespace    wme.dual.carriageway.spacer
-// @version      1.14.01
+// @version      1.15.00
 // @description  Sidebar tool: adjusts the gap between two carriageways or independently spaces four parallel roads, moving connected roads along with them.
 // @author       Boosh
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -48,7 +48,7 @@
       log2("could not save settings", err);
     }
   }
-  var SCRIPT_ID, SCRIPT_NAME, STORAGE_KEY, DEFAULTS, EARTH_RADIUS_M, MAX_PLAUSIBLE_GAP_M, MIN_TARGET_M, MAX_TARGET_M, state, log2;
+  var SCRIPT_ID, SCRIPT_NAME, STORAGE_KEY, DEFAULTS, EARTH_RADIUS_M, MAX_PLAUSIBLE_GAP_M, MIN_TARGET_M, MAX_TARGET_M, LINE_BLEND_M, LINE_REACH_M, LINE_LAYER, state, log2;
   var init_config = __esm({
     "scripts/wme-dual-carriageway-spacer/src/config.js"() {
       SCRIPT_ID = "wme-dual-carriageway-spacer";
@@ -59,6 +59,9 @@
       MAX_PLAUSIBLE_GAP_M = 150;
       MIN_TARGET_M = 2;
       MAX_TARGET_M = 100;
+      LINE_BLEND_M = 30;
+      LINE_REACH_M = 60;
+      LINE_LAYER = "dcs-drawn-centerline";
       state = {
         sdk: null,
         bootstrapped: false,
@@ -68,17 +71,7 @@
         selectionTimer: null,
         lastSelectionKey: "",
         manualCenterlineLL: null,
-        manualCenterlineSelectionKey: null,
-        drawingCenterline: false,
-        centerlinePointerHandler: null,
-        centerlineKeyHandler: null,
-        centerlineDrawingId: 0,
-        centerlinePendingConversions: 0,
-        centerlineOverlay: null,
-        centerlineOverlayUpdateId: 0,
-        centerlineOverlayTimer: null,
-        centerlineFinishRequested: false,
-        centerlineSelectionKey: null
+        drawingCenterline: false
       };
       log2 = (...args) => console.log(`${SCRIPT_NAME}:`, ...args);
     }
@@ -311,31 +304,6 @@
     }
     return best;
   }
-  function resamplePolyline(poly, count = 256) {
-    if (!Array.isArray(poly) || poly.length === 0) return [];
-    if (poly.length === 1) return poly.map((point) => point.slice());
-    const lengths = [0];
-    for (let i = 1; i < poly.length; i++) {
-      lengths[i] = lengths[i - 1] + Math.hypot(poly[i][0] - poly[i - 1][0], poly[i][1] - poly[i - 1][1]);
-    }
-    const total = lengths[lengths.length - 1];
-    if (!(total > 0)) return poly.map((point) => point.slice());
-    const result = [];
-    const samples = Math.max(2, count);
-    for (let i = 0; i < samples; i++) {
-      const target = total * i / (samples - 1);
-      let segment = 1;
-      while (segment < lengths.length && target > lengths[segment]) segment++;
-      segment = Math.min(segment, poly.length - 1);
-      const segmentLength = lengths[segment] - lengths[segment - 1];
-      const t = segmentLength > 0 ? (target - lengths[segment - 1]) / segmentLength : 0;
-      result.push([
-        poly[segment - 1][0] + (poly[segment][0] - poly[segment - 1][0]) * t,
-        poly[segment - 1][1] + (poly[segment][1] - poly[segment - 1][1]) * t
-      ]);
-    }
-    return result;
-  }
   function projectOntoPolyline(point, poly, extrapolateEnds = false) {
     if (!Array.isArray(poly) || poly.length === 0) return null;
     if (poly.length === 1) return { point: poly[0].slice(), normal: [1, 0], segmentIndex: 0, segmentT: 0, d2: (point[0] - poly[0][0]) ** 2 + (point[1] - poly[0][1]) ** 2 };
@@ -381,6 +349,116 @@
       segmentT: bestSegmentT,
       d2: bestD2
     };
+  }
+  function makeLineReference(line) {
+    const points = line.filter((p, i) => i === 0 || Math.hypot(p[0] - line[i - 1][0], p[1] - line[i - 1][1]) > 0.1);
+    if (points.length < 2) return null;
+    const stations = [0];
+    for (let i = 1; i < points.length; i++) {
+      stations[i] = stations[i - 1] + Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+    }
+    return { points, stations, length: stations[stations.length - 1] };
+  }
+  function locateOnLine(point, ref) {
+    const hit = projectOntoPolyline(point, ref.points, true);
+    const i = hit.segmentIndex;
+    const s = ref.stations[i] + hit.segmentT * (ref.stations[i + 1] - ref.stations[i]);
+    const signed = (point[0] - hit.point[0]) * hit.normal[0] + (point[1] - hit.point[1]) * hit.normal[1];
+    return { s, signed, foot: hit.point, normal: hit.normal };
+  }
+  function lineWeight(hit, ref, reach) {
+    if (Math.abs(hit.signed) > reach) return 0;
+    const overshoot = Math.max(0, -hit.s, hit.s - ref.length);
+    if (overshoot >= LINE_BLEND_M) return 0;
+    const t = 1 - overshoot / LINE_BLEND_M;
+    return t * t * (3 - 2 * t);
+  }
+  function densifyChain(chain, ref, proj, reach) {
+    const stations = [...ref.stations];
+    for (const f of [1 / 3, 2 / 3, 1]) stations.push(-LINE_BLEND_M * f, ref.length + LINE_BLEND_M * f);
+    const xy = chain.ll.map(proj.toXY);
+    const hits = xy.map((p) => locateOnLine(p, ref));
+    const ll = [chain.ll[0]];
+    const added = [false];
+    const newIndex = [0];
+    for (let i = 1; i < xy.length; i++) {
+      const a = xy[i - 1];
+      const b = xy[i];
+      const sa = hits[i - 1].s;
+      const sb = hits[i].s;
+      const length = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      const near = Math.min(Math.abs(hits[i - 1].signed), Math.abs(hits[i].signed)) <= reach;
+      if (near && length > 3 && Math.abs(sb - sa) > 1e-6) {
+        const cuts = stations.map((s) => (s - sa) / (sb - sa)).filter((t) => t * length > 1.5 && (1 - t) * length > 1.5).sort((x, y) => x - y);
+        let previous = 0;
+        for (const t of cuts) {
+          if ((t - previous) * length <= 1.5) continue;
+          previous = t;
+          ll.push(proj.toLL([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]));
+          added.push(true);
+        }
+      }
+      newIndex[i] = ll.length;
+      ll.push(chain.ll[i]);
+      added.push(false);
+    }
+    return {
+      order: chain.order.map((entry) => ({ ...entry, start: newIndex[entry.start], end: newIndex[entry.end] })),
+      ll,
+      nodeIdx: new Map([...chain.nodeIdx].map(([nid, index]) => [nid, newIndex[index]])),
+      added
+    };
+  }
+  function pruneAddedPoints(chain, newLL, proj) {
+    const xy = newLL.map(proj.toXY);
+    const keep = [0];
+    for (let i = 1; i < xy.length - 1; i++) {
+      if (chain.added[i]) {
+        const a = xy[keep[keep.length - 1]];
+        const b = xy[i + 1];
+        const q = closestPointOnPolyline(xy[i], [a, b]);
+        if (Math.hypot(xy[i][0] - q[0], xy[i][1] - q[1]) < 0.3) continue;
+      }
+      keep.push(i);
+    }
+    keep.push(xy.length - 1);
+    const newIndex = new Map(keep.map((old, index) => [old, index]));
+    return {
+      chain: {
+        order: chain.order.map((entry) => ({ ...entry, start: newIndex.get(entry.start), end: newIndex.get(entry.end) })),
+        ll: keep.map((i) => chain.ll[i]),
+        nodeIdx: new Map([...chain.nodeIdx].map(([nid, index]) => [nid, newIndex.get(index)]))
+      },
+      newLL: keep.map((i) => newLL[i])
+    };
+  }
+  function alignToDrawnLine(plan, lineLL, target, sideTarget, widenOnly) {
+    const { proj } = plan;
+    const ref = makeLineReference(lineLL.map(proj.toXY));
+    if (!ref) return null;
+    const offsets = plan.chainCount === 4 ? [target / 2 + sideTarget, target / 2, target / 2, target / 2 + sideTarget] : [target / 2, target / 2];
+    const reach = Math.max(...offsets) + LINE_REACH_M;
+    const dense = plan.chains.map((chain) => densifyChain(chain, ref, proj, reach));
+    const hits = dense.map((chain) => chain.ll.map((ll) => locateOnLine(proj.toXY(ll), ref)));
+    const covered = hits.map((list) => list.filter((h) => h.s >= 0 && h.s <= ref.length && Math.abs(h.signed) <= reach));
+    if (covered.some((list) => !list.length)) return null;
+    const meanSide = covered.map((list) => list.reduce((sum, h) => sum + h.signed, 0) / list.length);
+    const forward = meanSide[meanSide.length - 1] >= meanSide[0] ? 1 : -1;
+    const sides = plan.chainCount === 4 ? [-forward, -forward, forward, forward] : [-forward, forward];
+    const auto = plan.automatic(dense.map((chain) => chain.ll.map(proj.toXY)));
+    const moved = dense.map((chain, ci) => chain.ll.map((ll, i) => {
+      const hit = hits[ci][i];
+      const weight = lineWeight(hit, ref, reach);
+      if (weight === 0) return auto[ci][i];
+      const side = sides[ci];
+      let distance = offsets[ci];
+      if (widenOnly) distance = Math.max(distance, side * hit.signed);
+      const onLine = [hit.foot[0] + hit.normal[0] * side * distance, hit.foot[1] + hit.normal[1] * side * distance];
+      const base = proj.toXY(auto[ci][i]);
+      return proj.toLL([base[0] + (onLine[0] - base[0]) * weight, base[1] + (onLine[1] - base[1]) * weight]);
+    }));
+    const pruned = dense.map((chain, ci) => pruneAddedPoints(chain, moved[ci], proj));
+    return { ...plan, chains: pruned.map((p) => p.chain), newLL: pruned.map((p) => p.newLL), usedLine: true };
   }
   function measureChain(xy, otherXY) {
     const rows = xy.map((p, i) => {
@@ -669,67 +747,44 @@
           return { error: `Adjacent selected roads are ${gap.avg.toFixed(0)} m apart on average - that does not look like a set of parallel carriageways.` };
         }
       }
-      let newLL2;
-      if (manualCenterlineLL && manualCenterlineLL.length >= 2) {
-        const reference = resamplePolyline(manualCenterlineLL.map(proj.toXY), 256);
-        newLL2 = xy.map((line, chainIndex) => line.map((point) => {
-          const projected = projectOntoPolyline(point, reference, true);
-          let normal = projected.normal.slice();
-          if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
-            normal = [-normal[0], -normal[1]];
-          }
-          const isLeft = chainIndex < 2;
-          const innerDistance = target / 2;
-          const targetDistance = chainIndex === 0 || chainIndex === 3 ? innerDistance + sideTarget : innerDistance;
-          let finalDistance = targetDistance;
-          if (widenOnly) {
-            const currentSigned = (point[0] - projected.point[0]) * normal[0] + (point[1] - projected.point[1]) * normal[1];
-            finalDistance = Math.max(targetDistance, Math.abs(currentSigned));
-          }
-          const signedDistance = (isLeft ? -1 : 1) * finalDistance;
-          return proj.toLL([
-            projected.point[0] + normal[0] * signedDistance,
-            projected.point[1] + normal[1] * signedDistance
-          ]);
-        }));
-      } else {
-        const changes = intervals.map((gap, i) => {
-          const desired = i === 1 ? target : sideTarget;
-          const delta = desired - gap.avg;
-          return widenOnly && delta < 0 ? 0 : delta;
-        });
-        const offsets = [0];
-        for (const change of changes) offsets.push(offsets[offsets.length - 1] + change);
-        const meanOffset = offsets.reduce((sum2, offset) => sum2 + offset, 0) / offsets.length;
-        for (let i = 0; i < offsets.length; i++) offsets[i] -= meanOffset;
-        newLL2 = xy.map((line, chainIndex) => line.map((point, pointIndex) => {
-          const tangent = tangentAt(line, pointIndex);
-          let normal = [-tangent[1], tangent[0]];
-          if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
-            normal = [-normal[0], -normal[1]];
-          }
-          return proj.toLL([
-            point[0] + normal[0] * offsets[chainIndex],
-            point[1] + normal[1] * offsets[chainIndex]
-          ]);
-        }));
-      }
-      return {
+      const changes = intervals.map((gap, i) => {
+        const desired = i === 1 ? target : sideTarget;
+        const delta = desired - gap.avg;
+        return widenOnly && delta < 0 ? 0 : delta;
+      });
+      const offsets = [0];
+      for (const change of changes) offsets.push(offsets[offsets.length - 1] + change);
+      const meanOffset = offsets.reduce((sum2, offset) => sum2 + offset, 0) / offsets.length;
+      for (let i = 0; i < offsets.length; i++) offsets[i] -= meanOffset;
+      const automatic = (lines) => lines.map((line, chainIndex) => line.map((point, pointIndex) => {
+        const tangent = tangentAt(line, pointIndex);
+        let normal = [-tangent[1], tangent[0]];
+        if (normal[0] * lateral[0] + normal[1] * lateral[1] < 0) {
+          normal = [-normal[0], -normal[1]];
+        }
+        return proj.toLL([
+          point[0] + normal[0] * offsets[chainIndex],
+          point[1] + normal[1] * offsets[chainIndex]
+        ]);
+      }));
+      const plan4 = {
         chains: orderedChains,
         proj,
+        automatic,
         stats: {
           min: Math.min(...intervals.map((gap) => gap.min)),
           max: Math.max(...intervals.map((gap) => gap.max)),
           avg: intervals[1].avg
         },
         intervals,
-        newLL: newLL2,
         sides: null,
         weights: null,
         mode: "both",
         chainCount: 4,
         mergeNodes
       };
+      const aligned = manualCenterlineLL?.length >= 2 ? alignToDrawnLine(plan4, manualCenterlineLL, target, sideTarget, widenOnly) : null;
+      return aligned || { ...plan4, newLL: automatic(xy) };
     }
     const rows = [measureChain(xy[0], xy[1]), measureChain(xy[1], xy[0])];
     if (!rows[0] || !rows[1]) {
@@ -765,6 +820,15 @@
       high: { idx: highIdx, label: compassName(bearings[highIdx]) },
       low: { idx: 1 - highIdx, label: compassName(bearings[1 - highIdx]) }
     };
+    if (manualCenterlineLL?.length >= 2) {
+      const automatic = (lines) => {
+        const measured = [measureChain(lines[0], lines[1]), measureChain(lines[1], lines[0])];
+        return lines.map((line, i) => measured[i] ? shiftedXY(line, measured[i], target, widenOnly, 0.5).map(proj.toLL) : line.map(proj.toLL));
+      };
+      const plan2 = { chains, proj, stats, automatic, sides, weights: [0.5, 0.5], mode: "both", chainCount: 2, mergeNodes };
+      const aligned = alignToDrawnLine(plan2, manualCenterlineLL, target, target, widenOnly);
+      if (aligned) return aligned;
+    }
     const chosen = mode === "high" || mode === "low" ? mode : "both";
     const weights = chosen === "both" ? [0.5, 0.5] : [0, 0];
     if (chosen !== "both") weights[sides[chosen].idx] = 1;
@@ -1212,7 +1276,7 @@
       state.lastSelectionKey = key;
       state.ui.mode.value = "both";
     }
-    state.ui.modeContainer.hidden = plan?.chainCount === 4;
+    state.ui.modeContainer.hidden = plan?.chainCount === 4 || !!plan?.usedLine;
     const [optBoth, optHigh, optLow] = state.ui.mode.options;
     optBoth.text = "Both roads (the change is split between them)";
     if (plan && plan.sides) {
@@ -1231,10 +1295,10 @@
   function refreshStatus() {
     if (!state.ui) return;
     const ids = currentSelectionIds();
-    const selectionKey = ids.slice().sort((a, b) => a - b).join(",");
-    if (!state.drawingCenterline && state.manualCenterlineLL && state.manualCenterlineSelectionKey !== selectionKey) {
-      state.manualCenterlineLL = null;
-      state.manualCenterlineSelectionKey = null;
+    updateLineButtons();
+    if (state.drawingCenterline) {
+      setStatus("Drawing: click to add points, drag to pan the map, double-click to finish. Esc cancels.", "info");
+      return;
     }
     if (!ids.length) {
       updateModeOptions(null, ids);
@@ -1258,15 +1322,16 @@
     }
     updateModeOptions(plan, ids);
     const mode = state.ui.mode.value;
-    const moving = plan.chainCount === 4 || mode === "both" ? plan.chains : [plan.chains[plan.sides[mode].idx]];
+    const bothMove = plan.chainCount === 4 || plan.usedLine || mode === "both";
+    const moving = bothMove ? plan.chains : [plan.chains[plan.sides[mode].idx]];
     const s = plan.stats;
     let rbNote = "";
     if (state.ui.keepRb.checked) {
       const rb = findRoundaboutNodes(moving, new Set(ids));
       if (rb.fixed.size) rbNote = ` ${rb.fixed.size} roundabout connection(s) will stay in place.`;
     }
-    const modeNote = mode === "both" || plan.chainCount === 4 ? "" : ` Only the road on the ${plan.sides[mode].label} side will move.`;
-    const centerlineNote = plan.chainCount === 4 ? state.manualCenterlineLL ? ` Reference: drawn centerline (${state.manualCenterlineLL.length} points).` : " Reference: automatic midpoint centerline." : "";
+    const modeNote = bothMove ? "" : ` Only the road on the ${plan.sides[mode].label} side will move.`;
+    const centerlineNote = !state.manualCenterlineLL ? "" : plan.usedLine ? " Roads will align to the drawn line; parts beyond it use the automatic centerline." : " The drawn line does not cover these roads, so the automatic centerline is used.";
     const gapNote = plan.chainCount === 4 ? ` Current gaps (left to right): ${plan.intervals.map((gap) => gap.avg.toFixed(1)).join(" / ")} m; target center ${parsedGap} m and sides ${parsedSideGap} m.` : ` Current gap: min ${s.min.toFixed(1)} m \xB7 avg ${s.avg.toFixed(1)} m \xB7 max ${s.max.toFixed(1)} m.`;
     setStatus(
       `${ids.length} segments selected.${gapNote}${centerlineNote}${modeNote}${rbNote}`,
@@ -1280,13 +1345,8 @@
       return;
     }
     if (state.drawingCenterline) {
-      setStatus("Finish or cancel the drawn centerline before applying spacing.", "error");
+      setStatus("Finish the line (double-click) or cancel it (Esc) before applying spacing.", "error");
       return;
-    }
-    const selectionKey = ids.slice().sort((a, b) => a - b).join(",");
-    let manualCenterline = state.manualCenterlineLL;
-    if (state.drawingCenterline || manualCenterline && state.manualCenterlineSelectionKey !== selectionKey) {
-      manualCenterline = null;
     }
     const target = parseFloat(state.ui.gap.value);
     const sideTarget = parseFloat(state.ui.sideGap.value);
@@ -1302,212 +1362,61 @@
       state.settings.keepRoundabout,
       state.ui.mode.value,
       sideTarget,
-      manualCenterline
+      state.manualCenterlineLL
     );
     setStatus(result.message, result.ok ? "ok" : "error");
     log2(result.message);
   }
-  function stopDrawingCenterline() {
-    state.drawingCenterline = false;
-    state.centerlinePendingConversions = 0;
-    state.centerlineFinishRequested = false;
-    state.centerlineDrawingId++;
-    if (state.centerlineOverlayTimer) {
-      clearInterval(state.centerlineOverlayTimer);
-      state.centerlineOverlayTimer = null;
-    }
-    if (state.centerlineOverlay) {
-      state.centerlineOverlay.remove();
-      state.centerlineOverlay = null;
-    }
-    if (state.centerlinePointerHandler) {
-      document.removeEventListener("pointerdown", state.centerlinePointerHandler, true);
-      state.centerlinePointerHandler = null;
-    }
-    if (state.centerlineKeyHandler) {
-      document.removeEventListener("keydown", state.centerlineKeyHandler, true);
-      state.centerlineKeyHandler = null;
-    }
-    if (state.ui?.drawCenterline) state.ui.drawCenterline.textContent = "Draw centerline";
-  }
-  function finishDrawingCenterline(cancel = false) {
-    if (!cancel && state.centerlinePendingConversions > 0) {
-      state.centerlineFinishRequested = true;
-      setStatus("Finishing the centerline: waiting for the last map click to resolve.", "info");
-      return;
-    }
-    stopDrawingCenterline();
-    if (cancel) {
-      state.manualCenterlineLL = null;
-      state.manualCenterlineSelectionKey = null;
-      state.centerlineSelectionKey = null;
-      setStatus("Centerline drawing cancelled. Automatic midpoint centerline restored.", "info");
-      refreshStatus();
-      return;
-    }
-    if (!Array.isArray(state.manualCenterlineLL) || state.manualCenterlineLL.length < 2) {
-      state.manualCenterlineLL = null;
-      state.manualCenterlineSelectionKey = null;
-      state.centerlineSelectionKey = null;
-      setStatus("A centerline needs at least two map points.", "error");
-      refreshStatus();
-      return;
-    }
-    const ids = currentSelectionIds();
-    const selectionKey = ids.slice().sort((a, b) => a - b).join(",");
-    if (state.centerlineSelectionKey !== selectionKey) {
-      state.manualCenterlineLL = null;
-      state.manualCenterlineSelectionKey = null;
-      state.centerlineSelectionKey = null;
-      setStatus("The road selection changed during centerline drawing. Draw the centerline again.", "error");
-      refreshStatus();
-      return;
-    }
-    state.manualCenterlineSelectionKey = selectionKey;
-    state.centerlineSelectionKey = null;
-    setStatus(`Drawn centerline ready with ${state.manualCenterlineLL.length} points.`, "ok");
-    refreshStatus();
-  }
-  function ensureCenterlineOverlay() {
-    if (state.centerlineOverlay?.isConnected) return state.centerlineOverlay;
-    const mapElement = document.querySelector(".ol-viewport") || document.querySelector("canvas")?.parentElement || document.querySelector("#map");
-    if (!mapElement) return null;
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "dcs-centerline-overlay");
-    svg.setAttribute("width", "100%");
-    svg.setAttribute("height", "100%");
-    const rect = mapElement.getBoundingClientRect();
-    svg.setAttribute("viewBox", `0 0 ${Math.max(1, rect.width)} ${Math.max(1, rect.height)}`);
-    Object.assign(svg.style, {
-      position: "absolute",
-      inset: "0",
-      width: "100%",
-      height: "100%",
-      pointerEvents: "none",
-      zIndex: "1000"
-    });
-    mapElement.appendChild(svg);
-    state.centerlineOverlay = svg;
-    return svg;
-  }
-  async function updateCenterlineOverlay(drawingId) {
-    const svg = ensureCenterlineOverlay();
-    if (!svg) return;
-    const mapElement = svg.parentElement;
-    if (mapElement) {
-      const rect = mapElement.getBoundingClientRect();
-      svg.setAttribute("viewBox", `0 0 ${Math.max(1, rect.width)} ${Math.max(1, rect.height)}`);
-    }
-    if (!state.drawingCenterline || state.centerlineDrawingId !== drawingId) return;
-    if (!state.sdk?.Map?.getMapPixelFromLonLat) return;
-    const updateId = ++state.centerlineOverlayUpdateId;
-    const pixels = [];
-    for (const [lon, lat] of state.manualCenterlineLL) {
-      try {
-        const pixel = await state.sdk.Map.getMapPixelFromLonLat({ lonLat: { lon, lat } });
-        if (state.drawingCenterline && state.centerlineDrawingId === drawingId && pixel && Number.isFinite(pixel.x) && Number.isFinite(pixel.y)) {
-          pixels.push({ x: pixel.x, y: pixel.y });
+  function showDrawnLine() {
+    try {
+      state.sdk.Map.removeAllFeaturesFromLayer({ layerName: LINE_LAYER });
+      if (!state.manualCenterlineLL) return;
+      state.sdk.Map.addFeatureToLayer({
+        layerName: LINE_LAYER,
+        feature: {
+          id: "dcs-centerline",
+          type: "Feature",
+          properties: {},
+          geometry: { type: "LineString", coordinates: state.manualCenterlineLL }
         }
-      } catch (err) {
-        log2("centerline preview conversion failed", err);
-      }
-    }
-    if (!state.drawingCenterline || state.centerlineDrawingId !== drawingId || state.centerlineOverlayUpdateId !== updateId) return;
-    svg.replaceChildren();
-    if (pixels.length > 1) {
-      const polyline = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
-      polyline.setAttribute("points", pixels.map((point) => `${point.x},${point.y}`).join(" "));
-      polyline.setAttribute("fill", "none");
-      polyline.setAttribute("stroke", "#00aaff");
-      polyline.setAttribute("stroke-width", "4");
-      polyline.setAttribute("stroke-opacity", "0.75");
-      polyline.setAttribute("stroke-linecap", "round");
-      polyline.setAttribute("stroke-linejoin", "round");
-      svg.appendChild(polyline);
-    }
-    for (const point of pixels) {
-      const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-      circle.setAttribute("cx", String(point.x));
-      circle.setAttribute("cy", String(point.y));
-      circle.setAttribute("r", "5");
-      circle.setAttribute("fill", "#00aaff");
-      circle.setAttribute("fill-opacity", "0.75");
-      circle.setAttribute("stroke", "#ffffff");
-      circle.setAttribute("stroke-width", "1.5");
-      svg.appendChild(circle);
+      });
+    } catch (err) {
+      log2("could not show the drawn line", err);
     }
   }
-  function startDrawingCenterline() {
-    if (state.drawingCenterline) {
-      finishDrawingCenterline(false);
-      return;
-    }
-    state.manualCenterlineLL = [];
-    state.manualCenterlineSelectionKey = null;
-    const startIds = currentSelectionIds();
-    state.centerlineSelectionKey = startIds.slice().sort((a, b) => a - b).join(",");
-    state.centerlinePendingConversions = 0;
-    state.centerlineFinishRequested = false;
+  function updateLineButtons() {
+    state.ui.drawCenterline.disabled = state.drawingCenterline;
+    state.ui.clearCenterline.disabled = state.drawingCenterline || !state.manualCenterlineLL;
+  }
+  async function startDrawingCenterline() {
+    if (state.drawingCenterline) return;
     state.drawingCenterline = true;
-    state.centerlineDrawingId++;
-    const drawingId = state.centerlineDrawingId;
-    let nextPointIndex = 0;
-    const pendingPoints = /* @__PURE__ */ new Map();
-    if (state.ui?.drawCenterline) state.ui.drawCenterline.textContent = "Finish centerline";
-    ensureCenterlineOverlay();
-    if (state.centerlineOverlayTimer) clearInterval(state.centerlineOverlayTimer);
-    state.centerlineOverlayTimer = setInterval(() => {
-      if (state.drawingCenterline) updateCenterlineOverlay(drawingId);
-    }, 300);
-    state.centerlinePointerHandler = async (event) => {
-      if (!state.drawingCenterline || event.target?.closest?.(".dcs-centerline-control")) return;
-      const mapElement = document.querySelector(".ol-viewport") || document.querySelector("canvas") || document.querySelector("#map");
-      if (!mapElement?.contains(event.target) && event.target !== mapElement) return;
-      event.preventDefault();
-      event.stopPropagation();
-      const pointIndex = nextPointIndex++;
-      if (typeof state.sdk?.Map?.getLonLatFromPixel !== "function") {
-        setStatus("Map coordinate conversion is unavailable while drawing the centerline.", "error");
-        return;
+    state.ui.drawCenterline.blur();
+    refreshStatus();
+    let failure = null;
+    try {
+      const line = await state.sdk.Map.drawLine();
+      const coordinates = (line?.coordinates || line?.geometry?.coordinates || []).map((c) => [c[0], c[1]]);
+      if (coordinates.length >= 2) {
+        state.manualCenterlineLL = coordinates;
+        showDrawnLine();
+      } else {
+        failure = "A line needs at least two points.";
       }
-      state.centerlinePendingConversions++;
-      try {
-        const result = await state.sdk.Map.getLonLatFromPixel({ x: event.clientX, y: event.clientY });
-        if (!state.drawingCenterline || state.centerlineDrawingId !== drawingId) return;
-        const lon = Number(result?.lon ?? result?.lng);
-        const lat = Number(result?.lat);
-        if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
-        const point = [lon, lat];
-        pendingPoints.set(pointIndex, point);
-        state.manualCenterlineLL = [...pendingPoints.entries()].sort((a, b) => a[0] - b[0]).map((entry) => entry[1]);
-        updateCenterlineOverlay(drawingId);
-        setStatus(`Centerline point ${state.manualCenterlineLL.length} added. Press Enter or Finish to apply.`, "info");
-      } catch (err) {
-        log2("centerline point conversion failed", err);
-        setStatus("Could not convert that map click to a centerline point.", "error");
-      } finally {
-        if (state.centerlineDrawingId === drawingId) {
-          state.centerlinePendingConversions = Math.max(0, state.centerlinePendingConversions - 1);
-          if (state.centerlinePendingConversions === 0 && state.centerlineFinishRequested) {
-            state.centerlineFinishRequested = false;
-            finishDrawingCenterline(false);
-          }
-        }
-      }
-    };
-    state.centerlineKeyHandler = (event) => {
-      if (!state.drawingCenterline) return;
-      if (event.key === "Enter") {
-        event.preventDefault();
-        finishDrawingCenterline(false);
-      } else if (event.key === "Escape") {
-        event.preventDefault();
-        finishDrawingCenterline(true);
-      }
-    };
-    document.addEventListener("pointerdown", state.centerlinePointerHandler, true);
-    document.addEventListener("keydown", state.centerlineKeyHandler, true);
-    setStatus("Click two or more map locations for the centerline. Press Enter to finish or Esc to cancel.", "info");
+    } catch (err) {
+      const cancelled = state.sdk.Errors?.InvalidStateError && err instanceof state.sdk.Errors.InvalidStateError;
+      log2("line drawing ended without a line", err);
+      if (!cancelled) failure = `Could not draw the line (${err?.message ?? err}).`;
+    } finally {
+      state.drawingCenterline = false;
+      refreshStatus();
+      if (failure) setStatus(failure, "error");
+    }
+  }
+  function clearDrawnLine() {
+    state.manualCenterlineLL = null;
+    showDrawnLine();
+    refreshStatus();
   }
   async function initUi() {
     const page = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
@@ -1551,9 +1460,9 @@
           <label style="font-weight:normal;"><input id="dcs-widen-only" type="checkbox"> Only widen (never pull closer)</label><br>
           <label style="font-weight:normal;"><input id="dcs-keep-rb" type="checkbox"> Don't move nodes connected to a roundabout</label>
         </div>
-        <div class="dcs-centerline-control" style="margin-bottom:8px;">
-          <button id="dcs-draw-centerline" class="dcs-centerline-control btn btn-default btn-xs" type="button">Draw centerline</button>
-          <button id="dcs-clear-centerline" class="dcs-centerline-control btn btn-default btn-xs" type="button">Use automatic centerline</button>
+        <div style="margin-bottom:8px;">
+          <button id="dcs-draw-centerline" class="btn btn-default btn-xs" type="button">Draw line</button>
+          <button id="dcs-clear-centerline" class="btn btn-default btn-xs" type="button">Clear line</button>
         </div>
         <button id="dcs-apply" type="button" class="btn btn-primary btn-sm">Set gap</button>
         <div id="dcs-status" style="margin-top:10px;font-size:12px;line-height:1.4;"></div>
@@ -1579,14 +1488,15 @@
       refreshStatus();
     });
     state.ui.drawCenterline.addEventListener("click", startDrawingCenterline);
-    state.ui.clearCenterline.addEventListener("click", () => {
-      if (state.drawingCenterline) stopDrawingCenterline();
-      state.manualCenterlineLL = null;
-      state.manualCenterlineSelectionKey = null;
-      state.centerlineSelectionKey = null;
-      setStatus("Automatic midpoint centerline restored.", "info");
-      refreshStatus();
-    });
+    state.ui.clearCenterline.addEventListener("click", clearDrawnLine);
+    try {
+      state.sdk.Map.addLayer({
+        layerName: LINE_LAYER,
+        styleRules: [{ style: { strokeColor: "#00aaff", strokeWidth: 4, strokeOpacity: 0.8, strokeDashstyle: "dash", pointerEvents: "none" } }]
+      });
+    } catch (err) {
+      log2("could not add the drawn line layer", err);
+    }
     state.ui.apply.addEventListener("click", onApplyClick);
     state.ui.gap.addEventListener("change", refreshStatus);
     state.ui.sideGap.addEventListener("change", refreshStatus);
