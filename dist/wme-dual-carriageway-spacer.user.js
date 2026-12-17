@@ -838,6 +838,136 @@
   function fail(message) {
     return { ok: false, message };
   }
+  function cross2(a, b) {
+    return a[0] * b[1] - a[1] * b[0];
+  }
+  function unitVector(vector) {
+    const length = Math.hypot(vector[0], vector[1]);
+    return length > 1e-6 ? [vector[0] / length, vector[1] / length] : null;
+  }
+  function intersectLegAndSelectedEnd(nodeXY, legDirection, selectedEndXY, selectedDirection) {
+    const denominator = cross2(legDirection, selectedDirection);
+    if (Math.abs(denominator) < 1e-6) return null;
+    const delta = [selectedEndXY[0] - nodeXY[0], selectedEndXY[1] - nodeXY[1]];
+    return {
+      legDistance: cross2(delta, selectedDirection) / denominator,
+      roadDistance: cross2(delta, legDirection) / denominator,
+      point: [
+        nodeXY[0] + legDirection[0] * (cross2(delta, selectedDirection) / denominator),
+        nodeXY[1] + legDirection[1] * (cross2(delta, selectedDirection) / denominator)
+      ]
+    };
+  }
+  function connectedLeg(segment, nodeId, proj) {
+    const coords = segment?.geometry?.coordinates;
+    if (!Array.isArray(coords) || coords.length < 2) return null;
+    const atStart = segment.fromNodeId === nodeId;
+    const start = atStart ? 0 : coords.length - 1;
+    const step = atStart ? 1 : -1;
+    const nodeXY = proj.toXY(coords[start]);
+    for (let i = start + step; i >= 0 && i < coords.length; i += step) {
+      const adjacentXY = proj.toXY(coords[i]);
+      const vector = [adjacentXY[0] - nodeXY[0], adjacentXY[1] - nodeXY[1]];
+      const direction = unitVector(vector);
+      if (direction) return { direction, length: Math.hypot(vector[0], vector[1]) };
+    }
+    return null;
+  }
+  function smoothStep01(value) {
+    const t = Math.max(0, Math.min(1, value));
+    return t * t * (3 - 2 * t);
+  }
+  function easeChainAtNodes(chain, shiftedLL, nodeIds, proj) {
+    if (!nodeIds.size || chain.ll.length < 2 || chain.ll.length !== shiftedLL.length) {
+      return { chain, shiftedLL };
+    }
+    const baseXY = chain.ll.map(proj.toXY);
+    const shiftedXY2 = shiftedLL.map(proj.toXY);
+    const cumulative = [0];
+    for (let i = 1; i < baseXY.length; i++) {
+      cumulative[i] = cumulative[i - 1] + Math.hypot(
+        baseXY[i][0] - baseXY[i - 1][0],
+        baseXY[i][1] - baseXY[i - 1][1]
+      );
+    }
+    const fixedStations = [...nodeIds].map((nodeId) => chain.nodeIdx.get(nodeId)).filter((index) => Number.isInteger(index)).map((index) => cumulative[index]);
+    if (!fixedStations.length) return { chain, shiftedLL };
+    const stations = cumulative.map((distance, oldIndex) => ({ distance, oldIndices: [oldIndex] }));
+    for (const fixedStation of fixedStations) {
+      for (const distance of [10, 20, LINE_BLEND_M]) {
+        for (const station of [fixedStation - distance, fixedStation + distance]) {
+          if (station > 0 && station < cumulative[cumulative.length - 1]) {
+            stations.push({ distance: station, oldIndices: [] });
+          }
+        }
+      }
+    }
+    stations.sort((a, b) => a.distance - b.distance);
+    const uniqueStations = [];
+    for (const entry of stations) {
+      const previous = uniqueStations[uniqueStations.length - 1];
+      if (previous && Math.abs(previous.distance - entry.distance) < 1e-6) {
+        previous.oldIndices.push(...entry.oldIndices);
+      } else {
+        uniqueStations.push({ distance: entry.distance, oldIndices: entry.oldIndices.slice() });
+      }
+    }
+    const sample = (points, station) => {
+      let index = 1;
+      while (index < cumulative.length - 1 && station > cumulative[index]) index++;
+      const span = cumulative[index] - cumulative[index - 1];
+      const ratio = span > 0 ? (station - cumulative[index - 1]) / span : 0;
+      return [
+        points[index - 1][0] + (points[index][0] - points[index - 1][0]) * ratio,
+        points[index - 1][1] + (points[index][1] - points[index - 1][1]) * ratio
+      ];
+    };
+    const oldToNew = /* @__PURE__ */ new Map();
+    const newLL = uniqueStations.map((entry, newIndex) => {
+      for (const oldIndex of entry.oldIndices) oldToNew.set(oldIndex, newIndex);
+      const original = sample(baseXY, entry.distance);
+      const shifted = sample(shiftedXY2, entry.distance);
+      const weight = Math.min(...fixedStations.map(
+        (station) => smoothStep01(Math.abs(entry.distance - station) / LINE_BLEND_M)
+      ));
+      return proj.toLL([
+        original[0] + (shifted[0] - original[0]) * weight,
+        original[1] + (shifted[1] - original[1]) * weight
+      ]);
+    });
+    const remap = (index) => oldToNew.get(index);
+    return {
+      chain: {
+        ...chain,
+        ll: uniqueStations.map((entry) => proj.toLL(sample(baseXY, entry.distance))),
+        order: chain.order.map((entry) => ({ ...entry, start: remap(entry.start), end: remap(entry.end) })),
+        nodeIdx: new Map([...chain.nodeIdx].map(([nodeId, index]) => [nodeId, remap(index)]))
+      },
+      shiftedLL: newLL
+    };
+  }
+  function setTerminalIntersection(coords, pointLL, proj) {
+    if (coords.length < 2) return null;
+    const xy = coords.map(proj.toXY);
+    const pointXY = proj.toXY(pointLL);
+    const direction = unitVector([xy[1][0] - xy[0][0], xy[1][1] - xy[0][1]]);
+    if (!direction) return null;
+    const along = (pointXY[0] - xy[0][0]) * direction[0] + (pointXY[1] - xy[0][1]) * direction[1];
+    const lateral = Math.abs(cross2(direction, [pointXY[0] - xy[0][0], pointXY[1] - xy[0][1]]));
+    if (lateral > 0.5) return null;
+    if (Math.abs(along) <= 0.01) return [pointLL.slice(), ...coords.slice(1)];
+    if (along < 0) return [pointLL.slice(), ...coords];
+    const lengths = [0];
+    for (let i = 1; i < xy.length; i++) {
+      lengths[i] = lengths[i - 1] + Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]);
+    }
+    if (along >= lengths[lengths.length - 1] - 0.5) return null;
+    const trimmed = [pointLL.slice()];
+    for (let i = 1; i < xy.length; i++) {
+      if (lengths[i] > along + 0.01) trimmed.push(coords[i].slice());
+    }
+    return trimmed.length >= 2 ? trimmed : null;
+  }
   function fractionPointOnPolyline(point, coords) {
     let best = null;
     let bestD2 = Infinity;
@@ -1065,25 +1195,119 @@
     });
     const nodeNew = /* @__PURE__ */ new Map();
     const resolvedNodes = /* @__PURE__ */ new Map();
+    const joinPlans = /* @__PURE__ */ new Map();
+    const easeNodesByChain = /* @__PURE__ */ new Map();
+    const markForEasing = (nid, refs) => {
+      if (fixedNodes.has(nid)) return;
+      for (const { ci } of refs) {
+        if (!plan.newLL[ci]) continue;
+        if (!easeNodesByChain.has(ci)) easeNodesByChain.set(ci, /* @__PURE__ */ new Set());
+        easeNodesByChain.get(ci).add(nid);
+      }
+    };
     for (const [nid, refs] of nodeRefs) {
       const original = plan.chains[refs[0].ci].ll[refs[0].idx].slice();
-      const untouched = refs.some(({ ci }) => !plan.newLL[ci]);
       let coordinates = original;
-      if (!fixedNodes.has(nid) && !untouched) {
-        let preferredInner = null;
-        if (plan.chainCount === 4) {
-          const sharedIndexes = new Set(refs.map(({ ci }) => ci));
-          if (sharedIndexes.has(0) && sharedIndexes.has(1)) preferredInner = 1;
-          else if (sharedIndexes.has(3) && sharedIndexes.has(2)) preferredInner = 2;
+      const activeRefs = refs.filter(({ ci }) => plan.newLL[ci]);
+      const uniqueChains = [...new Set(activeRefs.map(({ ci }) => ci))];
+      let mustEase = false;
+      if (fixedNodes.has(nid)) {
+        coordinates = original;
+      } else if (uniqueChains.length > 1 || refs.some(({ ci }) => !plan.newLL[ci])) {
+        coordinates = original;
+        mustEase = true;
+      } else if (activeRefs.length === 1) {
+        const { ci, idx } = activeRefs[0];
+        const chain = plan.chains[ci];
+        const atStart = idx === 0;
+        const atEnd = idx === chain.ll.length - 1;
+        const unselectedIds = connectedSegmentIds(nid).filter((sid) => !selected.has(sid));
+        if (atStart !== atEnd && unselectedIds.length) {
+          const legs = [];
+          for (const sid of unselectedIds) {
+            const segment = getSegment(sid);
+            if (!segment) {
+              return fail(`Connected segment ${sid} is not loaded yet - pan or zoom slightly and try again.`);
+            }
+            const leg = connectedLeg(segment, nid, plan.proj);
+            if (!leg) return fail(`Connected segment ${sid} has no usable geometry at the shared node.`);
+            legs.push({ sid, ...leg });
+          }
+          let travelDirection = legs[0].direction;
+          let minTravel = 0;
+          let maxTravel = legs[0].length;
+          if (legs.length > 1) {
+            let straightPair = null;
+            for (let i = 0; i < legs.length && !straightPair; i++) {
+              for (let j = i + 1; j < legs.length; j++) {
+                const dot = legs[i].direction[0] * legs[j].direction[0] + legs[i].direction[1] * legs[j].direction[1];
+                if (dot <= -Math.cos(20 * Math.PI / 180)) {
+                  straightPair = [legs[i], legs[j]];
+                  break;
+                }
+              }
+            }
+            if (!straightPair) {
+              mustEase = true;
+            } else {
+              travelDirection = straightPair[0].direction;
+              minTravel = -straightPair[1].length;
+              maxTravel = straightPair[0].length;
+            }
+          }
+          if (!mustEase) {
+            const shiftedLine = plan.newLL[ci].map(plan.proj.toXY);
+            const endpoint = shiftedLine[idx];
+            const inwardPoint = atStart ? shiftedLine[idx + 1] : shiftedLine[idx - 1];
+            const selectedDirection = unitVector([
+              inwardPoint[0] - endpoint[0],
+              inwardPoint[1] - endpoint[1]
+            ]);
+            if (!selectedDirection) {
+              mustEase = true;
+            } else {
+              const alignment = Math.abs(
+                travelDirection[0] * selectedDirection[0] + travelDirection[1] * selectedDirection[1]
+              );
+              const continuation = Math.acos(Math.max(-1, Math.min(1, alignment))) < 20 * Math.PI / 180;
+              const nodeXY = plan.proj.toXY(original);
+              const intersection = continuation ? null : intersectLegAndSelectedEnd(nodeXY, travelDirection, endpoint, selectedDirection);
+              const terminalEntry = atStart ? chain.order[0] : chain.order[chain.order.length - 1];
+              const terminalInsideIndex = atStart ? terminalEntry.end : terminalEntry.start;
+              let terminalLength = 0;
+              for (let pointIndex = Math.min(idx, terminalInsideIndex) + 1; pointIndex <= Math.max(idx, terminalInsideIndex); pointIndex++) {
+                const a = plan.proj.toXY(chain.ll[pointIndex - 1]);
+                const b = plan.proj.toXY(chain.ll[pointIndex]);
+                terminalLength += Math.hypot(b[0] - a[0], b[1] - a[1]);
+              }
+              if (!intersection || intersection.legDistance < minTravel || intersection.legDistance > maxTravel || Math.hypot(intersection.point[0] - nodeXY[0], intersection.point[1] - nodeXY[1]) > 30 || intersection.roadDistance > 0 && intersection.roadDistance >= terminalLength - 0.5) {
+                mustEase = true;
+              } else {
+                coordinates = plan.proj.toLL(intersection.point);
+                nodeNew.set(nid, coordinates);
+                joinPlans.set(nid, { ci, atStart, segmentId: terminalEntry.id, coordinates });
+              }
+            }
+          }
+        } else if (unselectedIds.length || atStart === atEnd) {
+          mustEase = unselectedIds.length > 0;
         }
-        const candidates = preferredInner === null ? refs.map(({ ci, idx }) => plan.newLL[ci][idx]) : refs.filter(({ ci }) => ci === preferredInner).map(({ ci, idx }) => plan.newLL[ci][idx]);
-        coordinates = candidates.reduce(
-          (sum, point) => [sum[0] + point[0] / candidates.length, sum[1] + point[1] / candidates.length],
-          [0, 0]
-        );
-        nodeNew.set(nid, coordinates);
+        if (!nodeNew.has(nid) && !mustEase) {
+          coordinates = plan.newLL[ci][idx].slice();
+          nodeNew.set(nid, coordinates);
+        }
+      } else if (!activeRefs.length) {
+        coordinates = original;
+      } else {
+        mustEase = true;
       }
+      if (mustEase) markForEasing(nid, activeRefs);
       resolvedNodes.set(nid, coordinates);
+    }
+    for (const [ci, nodeIds] of easeNodesByChain) {
+      const eased = easeChainAtNodes(plan.chains[ci], plan.newLL[ci], nodeIds, plan.proj);
+      plan.chains[ci] = eased.chain;
+      plan.newLL[ci] = eased.shiftedLL;
     }
     const affected = /* @__PURE__ */ new Map();
     for (const nid of nodeNew.keys()) {
@@ -1107,50 +1331,34 @@
       if (!canEditNode(nid)) return fail(`Node ${nid} cannot be edited, so nothing was changed.`);
     }
     const geoms = /* @__PURE__ */ new Map();
-    plan.chains.forEach((chain, ci) => {
-      if (!plan.newLL[ci]) return;
+    for (const [ci, chain] of plan.chains.entries()) {
+      if (!plan.newLL[ci]) continue;
       for (const entry of chain.order) {
-        const coords = plan.newLL[ci].slice(entry.start, entry.end + 1).map((c) => [c[0], c[1]]);
-        if (resolvedNodes.has(entry.fromNode)) coords[0] = resolvedNodes.get(entry.fromNode).slice();
-        if (resolvedNodes.has(entry.toNode)) coords[coords.length - 1] = resolvedNodes.get(entry.toNode).slice();
-        if (entry.reversed) coords.reverse();
+        let coords = plan.newLL[ci].slice(entry.start, entry.end + 1).map((c) => [c[0], c[1]]);
+        const startJoin = joinPlans.get(entry.fromNode);
+        const endJoin = joinPlans.get(entry.toNode);
+        if (resolvedNodes.has(entry.fromNode) && !startJoin) coords[0] = resolvedNodes.get(entry.fromNode).slice();
+        if (resolvedNodes.has(entry.toNode) && !endJoin) coords[coords.length - 1] = resolvedNodes.get(entry.toNode).slice();
+        if (startJoin?.ci === ci && startJoin.segmentId === entry.id && startJoin.atStart) {
+          coords = setTerminalIntersection(coords, startJoin.coordinates, plan.proj);
+          if (!coords) return fail("Could not safely trim or extend the selected road to the connected node.");
+        }
+        if (endJoin?.ci === ci && endJoin.segmentId === entry.id && !endJoin.atStart) {
+          const oriented = setTerminalIntersection(coords.slice().reverse(), endJoin.coordinates, plan.proj);
+          if (!oriented) return fail("Could not safely trim or extend the selected road to the connected node.");
+          coords = oriented.reverse();
+        }
         geoms.set(entry.id, coords);
       }
-    });
+    }
     for (const [sid, seg] of affected) {
       const orig = seg.geometry.coordinates.map((c) => [c[0], c[1]]);
       const coords = orig.map((c) => c.slice());
       const last = coords.length - 1;
       const fromNew = nodeNew.get(seg.fromNodeId);
       const toNew = nodeNew.get(seg.toNodeId);
-      if (fromNew || toNew) {
-        const xy = orig.map(plan.proj.toXY);
-        const dFxy = fromNew ? [plan.proj.toXY(fromNew)[0] - xy[0][0], plan.proj.toXY(fromNew)[1] - xy[0][1]] : [0, 0];
-        const dTxy = toNew ? [plan.proj.toXY(toNew)[0] - xy[last][0], plan.proj.toXY(toNew)[1] - xy[last][1]] : [0, 0];
-        const cum = [0];
-        for (let i = 1; i <= last; i++) {
-          cum[i] = cum[i - 1] + Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]);
-        }
-        const total = cum[last] > 0 ? cum[last] : 1;
-        for (let i = 1; i < last; i++) {
-          const f = cum[i] / total;
-          const tangent = tangentAt(xy, i);
-          const normal = [-tangent[1], tangent[0]];
-          const fromLateral = dFxy[0] * normal[0] + dFxy[1] * normal[1];
-          const toLateral = dTxy[0] * normal[0] + dTxy[1] * normal[1];
-          const movedXY = [
-            xy[i][0] + normal[0] * (fromLateral * (1 - f) + toLateral * f),
-            xy[i][1] + normal[1] * (fromLateral * (1 - f) + toLateral * f)
-          ];
-          coords[i] = plan.proj.toLL(movedXY);
-        }
-        if (fromNew) coords[0] = fromNew.slice();
-        if (toNew) coords[last] = toNew.slice();
-      } else if (fromNew) {
-        coords[0] = fromNew.slice();
-      } else if (toNew) {
-        coords[last] = toNew.slice();
-      }
+      if (fromNew) coords[0] = fromNew.slice();
+      if (toNew) coords[last] = toNew.slice();
       geoms.set(sid, coords);
     }
     const hazardMoves = [];

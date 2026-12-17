@@ -8,7 +8,15 @@
  * node/segment updates in one configured transaction.
  */
 
-import { DEFAULTS, MAX_PLAUSIBLE_GAP_M, MAX_TARGET_M, MIN_TARGET_M, SCRIPT_NAME, state } from './config.js';
+import {
+  DEFAULTS,
+  LINE_BLEND_M,
+  MAX_PLAUSIBLE_GAP_M,
+  MAX_TARGET_M,
+  MIN_TARGET_M,
+  SCRIPT_NAME,
+  state,
+} from './config.js';
 import {
   alignToDrawnLine,
   closestPointOnPolyline,
@@ -234,6 +242,170 @@ export function planShift(ids, target, widenOnly, mode = 'both', sideTarget = ta
 
 function fail(message) {
   return { ok: false, message };
+}
+
+// What it does: Provides shared vector operations for the local-metre junction calculations.
+// Why it exists: Intersection and direction checks must use one consistent coordinate basis.
+// What problem it solves: Avoids longitude/latitude approximations in endpoint safety decisions.
+function cross2(a, b) {
+  return a[0] * b[1] - a[1] * b[0];
+}
+
+function unitVector(vector) {
+  const length = Math.hypot(vector[0], vector[1]);
+  return length > 1e-6 ? [vector[0] / length, vector[1] / length] : null;
+}
+
+// What it does: Finds the intersection of an unselected leg line and the selected road's end line.
+// Why it exists: A shifted selected-road endpoint may no longer meet its original connected leg.
+// What problem it solves: Allows the node to slide only along a connected leg and lets the selected
+// road be extended or trimmed at a mathematically exact shared endpoint.
+function intersectLegAndSelectedEnd(nodeXY, legDirection, selectedEndXY, selectedDirection) {
+  const denominator = cross2(legDirection, selectedDirection);
+  if (Math.abs(denominator) < 1e-6) return null;
+  const delta = [selectedEndXY[0] - nodeXY[0], selectedEndXY[1] - nodeXY[1]];
+  return {
+    legDistance: cross2(delta, selectedDirection) / denominator,
+    roadDistance: cross2(delta, legDirection) / denominator,
+    point: [
+      nodeXY[0] + legDirection[0] * (cross2(delta, selectedDirection) / denominator),
+      nodeXY[1] + legDirection[1] * (cross2(delta, selectedDirection) / denominator),
+    ],
+  };
+}
+
+// What it does: Resolves the first geometry leg leaving a connected node.
+// Why it exists: Node movement must follow the actual unselected-road leg, not a global average.
+// What problem it solves: Preserves every unselected road shape point while constraining its node
+// to the segment from the node to its first adjacent geometry point.
+function connectedLeg(segment, nodeId, proj) {
+  const coords = segment?.geometry?.coordinates;
+  if (!Array.isArray(coords) || coords.length < 2) return null;
+  const atStart = segment.fromNodeId === nodeId;
+  const start = atStart ? 0 : coords.length - 1;
+  const step = atStart ? 1 : -1;
+  const nodeXY = proj.toXY(coords[start]);
+  for (let i = start + step; i >= 0 && i < coords.length; i += step) {
+    const adjacentXY = proj.toXY(coords[i]);
+    const vector = [adjacentXY[0] - nodeXY[0], adjacentXY[1] - nodeXY[1]];
+    const direction = unitVector(vector);
+    if (direction) return { direction, length: Math.hypot(vector[0], vector[1]) };
+  }
+  return null;
+}
+
+// What it does: Computes the smooth transition weight used by node easing.
+// Why it exists: A linear ramp creates a visible kink where the offset begins.
+// What problem it solves: Blends the selected road back to fixed junction nodes smoothly.
+function smoothStep01(value) {
+  const t = Math.max(0, Math.min(1, value));
+  return t * t * (3 - 2 * t);
+}
+
+// What it does: Eases selected-chain geometry from a fixed node to its shifted line over 30 metres.
+// Why it exists: Some junctions cannot safely move without distorting other connected roads.
+// What problem it solves: Prevents a kink at a pinned node while preserving its identity and
+// creating enough intermediate points for a smooth return to the requested offset.
+function easeChainAtNodes(chain, shiftedLL, nodeIds, proj) {
+  if (!nodeIds.size || chain.ll.length < 2 || chain.ll.length !== shiftedLL.length) {
+    return { chain, shiftedLL };
+  }
+  const baseXY = chain.ll.map(proj.toXY);
+  const shiftedXY = shiftedLL.map(proj.toXY);
+  const cumulative = [0];
+  for (let i = 1; i < baseXY.length; i++) {
+    cumulative[i] = cumulative[i - 1] + Math.hypot(
+      baseXY[i][0] - baseXY[i - 1][0],
+      baseXY[i][1] - baseXY[i - 1][1]
+    );
+  }
+  const fixedStations = [...nodeIds]
+    .map((nodeId) => chain.nodeIdx.get(nodeId))
+    .filter((index) => Number.isInteger(index))
+    .map((index) => cumulative[index]);
+  if (!fixedStations.length) return { chain, shiftedLL };
+
+  const stations = cumulative.map((distance, oldIndex) => ({ distance, oldIndices: [oldIndex] }));
+  for (const fixedStation of fixedStations) {
+    for (const distance of [10, 20, LINE_BLEND_M]) {
+      for (const station of [fixedStation - distance, fixedStation + distance]) {
+        if (station > 0 && station < cumulative[cumulative.length - 1]) {
+          stations.push({ distance: station, oldIndices: [] });
+        }
+      }
+    }
+  }
+  stations.sort((a, b) => a.distance - b.distance);
+  const uniqueStations = [];
+  for (const entry of stations) {
+    const previous = uniqueStations[uniqueStations.length - 1];
+    if (previous && Math.abs(previous.distance - entry.distance) < 1e-6) {
+      previous.oldIndices.push(...entry.oldIndices);
+    } else {
+      uniqueStations.push({ distance: entry.distance, oldIndices: entry.oldIndices.slice() });
+    }
+  }
+
+  const sample = (points, station) => {
+    let index = 1;
+    while (index < cumulative.length - 1 && station > cumulative[index]) index++;
+    const span = cumulative[index] - cumulative[index - 1];
+    const ratio = span > 0 ? (station - cumulative[index - 1]) / span : 0;
+    return [
+      points[index - 1][0] + (points[index][0] - points[index - 1][0]) * ratio,
+      points[index - 1][1] + (points[index][1] - points[index - 1][1]) * ratio,
+    ];
+  };
+  const oldToNew = new Map();
+  const newLL = uniqueStations.map((entry, newIndex) => {
+    for (const oldIndex of entry.oldIndices) oldToNew.set(oldIndex, newIndex);
+    const original = sample(baseXY, entry.distance);
+    const shifted = sample(shiftedXY, entry.distance);
+    const weight = Math.min(...fixedStations.map((station) =>
+      smoothStep01(Math.abs(entry.distance - station) / LINE_BLEND_M)
+    ));
+    return proj.toLL([
+      original[0] + (shifted[0] - original[0]) * weight,
+      original[1] + (shifted[1] - original[1]) * weight,
+    ]);
+  });
+  const remap = (index) => oldToNew.get(index);
+  return {
+    chain: {
+      ...chain,
+      ll: uniqueStations.map((entry) => proj.toLL(sample(baseXY, entry.distance))),
+      order: chain.order.map((entry) => ({ ...entry, start: remap(entry.start), end: remap(entry.end) })),
+      nodeIdx: new Map([...chain.nodeIdx].map(([nodeId, index]) => [nodeId, remap(index)])),
+    },
+    shiftedLL: newLL,
+  };
+}
+
+// What it does: Trims or extends a selected terminal segment to an accepted junction intersection.
+// Why it exists: The moved WME node and selected road geometry must share exactly one endpoint.
+// What problem it solves: Removes overshooting geometry and prevents the selected road doubling back.
+function setTerminalIntersection(coords, pointLL, proj) {
+  if (coords.length < 2) return null;
+  const xy = coords.map(proj.toXY);
+  const pointXY = proj.toXY(pointLL);
+  const direction = unitVector([xy[1][0] - xy[0][0], xy[1][1] - xy[0][1]]);
+  if (!direction) return null;
+  const along = (pointXY[0] - xy[0][0]) * direction[0] + (pointXY[1] - xy[0][1]) * direction[1];
+  const lateral = Math.abs(cross2(direction, [pointXY[0] - xy[0][0], pointXY[1] - xy[0][1]]));
+  if (lateral > 0.5) return null;
+  if (Math.abs(along) <= 0.01) return [pointLL.slice(), ...coords.slice(1)];
+  if (along < 0) return [pointLL.slice(), ...coords];
+
+  const lengths = [0];
+  for (let i = 1; i < xy.length; i++) {
+    lengths[i] = lengths[i - 1] + Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]);
+  }
+  if (along >= lengths[lengths.length - 1] - 0.5) return null;
+  const trimmed = [pointLL.slice()];
+  for (let i = 1; i < xy.length; i++) {
+    if (lengths[i] > along + 0.01) trimmed.push(coords[i].slice());
+  }
+  return trimmed.length >= 2 ? trimmed : null;
 }
 
 // What it does: finds a polyline position by cumulative longitudinal fraction and preserves the
@@ -496,27 +668,143 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
   });
   const nodeNew = new Map();
   const resolvedNodes = new Map();
+  const joinPlans = new Map();
+  const easeNodesByChain = new Map();
+  const markForEasing = (nid, refs) => {
+    if (fixedNodes.has(nid)) return;
+    for (const { ci } of refs) {
+      if (!plan.newLL[ci]) continue;
+      if (!easeNodesByChain.has(ci)) easeNodesByChain.set(ci, new Set());
+      easeNodesByChain.get(ci).add(nid);
+    }
+  };
   for (const [nid, refs] of nodeRefs) {
     const original = plan.chains[refs[0].ci].ll[refs[0].idx].slice();
-    const untouched = refs.some(({ ci }) => !plan.newLL[ci]);
     let coordinates = original;
-    if (!fixedNodes.has(nid) && !untouched) {
-      let preferredInner = null;
-      if (plan.chainCount === 4) {
-        const sharedIndexes = new Set(refs.map(({ ci }) => ci));
-        if (sharedIndexes.has(0) && sharedIndexes.has(1)) preferredInner = 1;
-        else if (sharedIndexes.has(3) && sharedIndexes.has(2)) preferredInner = 2;
+    const activeRefs = refs.filter(({ ci }) => plan.newLL[ci]);
+    const uniqueChains = [...new Set(activeRefs.map(({ ci }) => ci))];
+    let mustEase = false;
+
+    if (fixedNodes.has(nid)) {
+      coordinates = original;
+    } else if (uniqueChains.length > 1 || refs.some(({ ci }) => !plan.newLL[ci])) {
+      // What it does: Pins nodes shared by multiple selected carriageways.
+      // Why it exists: Two selected roads cannot both terminate cleanly at a moved shared node.
+      // What problem it solves: Avoids pulling one selected road sideways at the expense of another.
+      coordinates = original;
+      mustEase = true;
+    } else if (activeRefs.length === 1) {
+      const { ci, idx } = activeRefs[0];
+      const chain = plan.chains[ci];
+      const atStart = idx === 0;
+      const atEnd = idx === chain.ll.length - 1;
+      const unselectedIds = connectedSegmentIds(nid).filter((sid) => !selected.has(sid));
+
+      if (atStart !== atEnd && unselectedIds.length) {
+        const legs = [];
+        for (const sid of unselectedIds) {
+          const segment = getSegment(sid);
+          if (!segment) {
+            return fail(`Connected segment ${sid} is not loaded yet - pan or zoom slightly and try again.`);
+          }
+          const leg = connectedLeg(segment, nid, plan.proj);
+          if (!leg) return fail(`Connected segment ${sid} has no usable geometry at the shared node.`);
+          legs.push({ sid, ...leg });
+        }
+
+        let travelDirection = legs[0].direction;
+        let minTravel = 0;
+        let maxTravel = legs[0].length;
+        if (legs.length > 1) {
+          let straightPair = null;
+          for (let i = 0; i < legs.length && !straightPair; i++) {
+            for (let j = i + 1; j < legs.length; j++) {
+              const dot = legs[i].direction[0] * legs[j].direction[0]
+                + legs[i].direction[1] * legs[j].direction[1];
+              if (dot <= -Math.cos((20 * Math.PI) / 180)) {
+                straightPair = [legs[i], legs[j]];
+                break;
+              }
+            }
+          }
+          if (!straightPair) {
+            mustEase = true;
+          } else {
+            travelDirection = straightPair[0].direction;
+            minTravel = -straightPair[1].length;
+            maxTravel = straightPair[0].length;
+          }
+        }
+
+        if (!mustEase) {
+          const shiftedLine = plan.newLL[ci].map(plan.proj.toXY);
+          const endpoint = shiftedLine[idx];
+          const inwardPoint = atStart ? shiftedLine[idx + 1] : shiftedLine[idx - 1];
+          const selectedDirection = unitVector([
+            inwardPoint[0] - endpoint[0],
+            inwardPoint[1] - endpoint[1],
+          ]);
+          if (!selectedDirection) {
+            mustEase = true;
+          } else {
+            const alignment = Math.abs(
+              travelDirection[0] * selectedDirection[0] +
+              travelDirection[1] * selectedDirection[1]
+            );
+            const continuation = Math.acos(Math.max(-1, Math.min(1, alignment))) < (20 * Math.PI) / 180;
+            const nodeXY = plan.proj.toXY(original);
+            const intersection = continuation
+              ? null
+              : intersectLegAndSelectedEnd(nodeXY, travelDirection, endpoint, selectedDirection);
+            const terminalEntry = atStart ? chain.order[0] : chain.order[chain.order.length - 1];
+            const terminalInsideIndex = atStart ? terminalEntry.end : terminalEntry.start;
+            let terminalLength = 0;
+            for (
+              let pointIndex = Math.min(idx, terminalInsideIndex) + 1;
+              pointIndex <= Math.max(idx, terminalInsideIndex);
+              pointIndex++
+            ) {
+              const a = plan.proj.toXY(chain.ll[pointIndex - 1]);
+              const b = plan.proj.toXY(chain.ll[pointIndex]);
+              terminalLength += Math.hypot(b[0] - a[0], b[1] - a[1]);
+            }
+
+            if (
+              !intersection ||
+              intersection.legDistance < minTravel ||
+              intersection.legDistance > maxTravel ||
+              Math.hypot(intersection.point[0] - nodeXY[0], intersection.point[1] - nodeXY[1]) > 30 ||
+              (intersection.roadDistance > 0 && intersection.roadDistance >= terminalLength - 0.5)
+            ) {
+              mustEase = true;
+            } else {
+              coordinates = plan.proj.toLL(intersection.point);
+              nodeNew.set(nid, coordinates);
+              joinPlans.set(nid, { ci, atStart, segmentId: terminalEntry.id, coordinates });
+            }
+          }
+        }
+      } else if (unselectedIds.length || atStart === atEnd) {
+        mustEase = unselectedIds.length > 0;
       }
-      const candidates = preferredInner === null
-        ? refs.map(({ ci, idx }) => plan.newLL[ci][idx])
-        : refs.filter(({ ci }) => ci === preferredInner).map(({ ci, idx }) => plan.newLL[ci][idx]);
-      coordinates = candidates.reduce(
-        (sum, point) => [sum[0] + point[0] / candidates.length, sum[1] + point[1] / candidates.length],
-        [0, 0]
-      );
-      nodeNew.set(nid, coordinates);
+
+      if (!nodeNew.has(nid) && !mustEase) {
+        coordinates = plan.newLL[ci][idx].slice();
+        nodeNew.set(nid, coordinates);
+      }
+    } else if (!activeRefs.length) {
+      coordinates = original;
+    } else {
+      mustEase = true;
     }
+    if (mustEase) markForEasing(nid, activeRefs);
     resolvedNodes.set(nid, coordinates);
+  }
+
+  for (const [ci, nodeIds] of easeNodesByChain) {
+    const eased = easeChainAtNodes(plan.chains[ci], plan.newLL[ci], nodeIds, plan.proj);
+    plan.chains[ci] = eased.chain;
+    plan.newLL[ci] = eased.shiftedLL;
   }
 
   const affected = new Map();
@@ -545,16 +833,27 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
   }
 
   const geoms = new Map();
-  plan.chains.forEach((chain, ci) => {
-    if (!plan.newLL[ci]) return;
+  for (const [ci, chain] of plan.chains.entries()) {
+    if (!plan.newLL[ci]) continue;
     for (const entry of chain.order) {
-      const coords = plan.newLL[ci].slice(entry.start, entry.end + 1).map((c) => [c[0], c[1]]);
-      if (resolvedNodes.has(entry.fromNode)) coords[0] = resolvedNodes.get(entry.fromNode).slice();
-      if (resolvedNodes.has(entry.toNode)) coords[coords.length - 1] = resolvedNodes.get(entry.toNode).slice();
-      if (entry.reversed) coords.reverse();
+      let coords = plan.newLL[ci].slice(entry.start, entry.end + 1).map((c) => [c[0], c[1]]);
+      const startJoin = joinPlans.get(entry.fromNode);
+      const endJoin = joinPlans.get(entry.toNode);
+      if (resolvedNodes.has(entry.fromNode) && !startJoin) coords[0] = resolvedNodes.get(entry.fromNode).slice();
+      if (resolvedNodes.has(entry.toNode) && !endJoin) coords[coords.length - 1] = resolvedNodes.get(entry.toNode).slice();
+
+      if (startJoin?.ci === ci && startJoin.segmentId === entry.id && startJoin.atStart) {
+        coords = setTerminalIntersection(coords, startJoin.coordinates, plan.proj);
+        if (!coords) return fail('Could not safely trim or extend the selected road to the connected node.');
+      }
+      if (endJoin?.ci === ci && endJoin.segmentId === entry.id && !endJoin.atStart) {
+        const oriented = setTerminalIntersection(coords.slice().reverse(), endJoin.coordinates, plan.proj);
+        if (!oriented) return fail('Could not safely trim or extend the selected road to the connected node.');
+        coords = oriented.reverse();
+      }
       geoms.set(entry.id, coords);
     }
-  });
+  }
 
   for (const [sid, seg] of affected) {
     const orig = seg.geometry.coordinates.map((c) => [c[0], c[1]]);
@@ -563,48 +862,12 @@ export function runShift(ids, target, widenOnly, keepRoundabout = true, mode = '
     const fromNew = nodeNew.get(seg.fromNodeId);
     const toNew = nodeNew.get(seg.toNodeId);
 
-    // What it does: Tapers every connected-segment displacement from a moved node toward a fixed endpoint.
-    // Why it exists: A merged or crossing road may share only one chain node, so moving only that
-    // endpoint creates a sharp bend and leaves the rest of the road following no valid local direction.
-    // What problem it solves: Prevents an unselected road from rotating or skewing at the southeast
-    // merge endpoint while keeping its fixed node and longitudinal route stable.
-    if (fromNew || toNew) {
-      const xy = orig.map(plan.proj.toXY);
-      // What it does: Removes longitudinal node drift before tapering unselected segment shape points.
-      // Why it exists: merge-node movement may contain a tangent component that is not desired along
-      // the entire connected road.
-      // What problem it solves: Only lateral displacement is blended into the original polyline,
-      // while endpoints still receive the exact resolved WME node coordinate.
-      const dFxy = fromNew
-        ? [plan.proj.toXY(fromNew)[0] - xy[0][0], plan.proj.toXY(fromNew)[1] - xy[0][1]]
-        : [0, 0];
-      const dTxy = toNew
-        ? [plan.proj.toXY(toNew)[0] - xy[last][0], plan.proj.toXY(toNew)[1] - xy[last][1]]
-        : [0, 0];
-      const cum = [0];
-      for (let i = 1; i <= last; i++) {
-        cum[i] = cum[i - 1] + Math.hypot(xy[i][0] - xy[i - 1][0], xy[i][1] - xy[i - 1][1]);
-      }
-      const total = cum[last] > 0 ? cum[last] : 1;
-      for (let i = 1; i < last; i++) {
-        const f = cum[i] / total;
-        const tangent = tangentAt(xy, i);
-        const normal = [-tangent[1], tangent[0]];
-        const fromLateral = dFxy[0] * normal[0] + dFxy[1] * normal[1];
-        const toLateral = dTxy[0] * normal[0] + dTxy[1] * normal[1];
-        const movedXY = [
-          xy[i][0] + normal[0] * (fromLateral * (1 - f) + toLateral * f),
-          xy[i][1] + normal[1] * (fromLateral * (1 - f) + toLateral * f),
-        ];
-        coords[i] = plan.proj.toLL(movedXY);
-      }
-      if (fromNew) coords[0] = fromNew.slice();
-      if (toNew) coords[last] = toNew.slice();
-    } else if (fromNew) {
-      coords[0] = fromNew.slice();
-    } else if (toNew) {
-      coords[last] = toNew.slice();
-    }
+    // What it does: Updates only endpoints of connected unselected roads.
+    // Why it exists: Their original geometry must remain unchanged when a shared node slides
+    // along the permitted leg or straight continuation.
+    // What problem it solves: Preserves every non-node point and the exact existing road shape.
+    if (fromNew) coords[0] = fromNew.slice();
+    if (toNew) coords[last] = toNew.slice();
     geoms.set(sid, coords);
   }
 
