@@ -9,6 +9,7 @@
  */
 
 import { log, state } from './config.js';
+import { recordLog } from './diagnostics.js';
 
 export function stateFlag(prop) {
   try {
@@ -75,6 +76,47 @@ export function connectedSegmentIds(nodeId) {
     log('getAll fallback failed', err);
   }
   return [...connected];
+}
+
+// What it does: Captures selected segments and every directly connected segment with geometry.
+// Why it exists: Support logs need enough map context to reproduce junction and endpoint behavior.
+// What problem it solves: Prevents reports from omitting unselected roads that the edit may adjust.
+export function describeRoadNetwork(selectedIds) {
+  const selected = new Set(selectedIds);
+  const connectedByNode = [];
+  const involved = new Set(selected);
+  for (const id of selected) {
+    const segment = getSegment(id);
+    if (!segment) continue;
+    for (const nodeId of [segment.fromNodeId, segment.toNodeId]) {
+      if (nodeId == null) continue;
+      const segmentIds = connectedSegmentIds(nodeId);
+      connectedByNode.push({ nodeId, segmentIds });
+      for (const connectedId of segmentIds) involved.add(connectedId);
+    }
+  }
+  const segments = [...involved].map((id) => {
+    const segment = getSegment(id);
+    if (!segment) return { id, selected: selected.has(id), loaded: false };
+    return {
+      id: segment.id,
+      selected: selected.has(id),
+      loaded: true,
+      fromNodeId: segment.fromNodeId,
+      toNodeId: segment.toNodeId,
+      roadType: segment.roadType,
+      roadTypeId: segment.roadTypeId,
+      streetId: segment.streetId,
+      name: segment.name,
+      streetName: segment.streetName,
+      lockRank: segment.lockRank,
+      isToll: segment.isToll,
+      isPrivate: segment.isPrivate,
+      junctionId: segment.junctionId,
+      geometry: segment.geometry?.coordinates?.map((coordinate) => coordinate.slice()) ?? null,
+    };
+  });
+  return { selectedSegmentIds: [...selected], connectedByNode, segments };
 }
 
 export function hasGeometryPermission(segmentId) {

@@ -11,6 +11,7 @@
 import { loadSettings, log, SCRIPT_ID, SCRIPT_NAME, state } from './config.js';
 import { stateFlag } from './sdk.js';
 import { initUi } from './ui.js';
+import { recordLog } from './diagnostics.js';
 
 export async function bootstrap() {
   // What it does: guarantees startup work executes only once across SDK and wme-ready signals.
@@ -18,6 +19,7 @@ export async function bootstrap() {
   // What problem it solves: prevents duplicate sidebar tabs and duplicate selection event handlers.
   if (state.bootstrapped || state.bootstrapping) return;
   state.bootstrapping = true;
+  recordLog('bootstrap.started');
 
   try {
     // What it does: obtains the SDK only after WME exposes the userscript-ready state.
@@ -50,10 +52,13 @@ export async function bootstrap() {
       await state.sdk.Events.once({ eventName: 'wme-ready' });
     }
     loadSettings();
+    recordLog('bootstrap.sdk-ready', { userscriptReady, sdkReady: stateFlag('isReady') });
     await initUi();
     state.bootstrapped = true;
+    recordLog('bootstrap.completed');
   } catch (err) {
     console.error(`${SCRIPT_NAME}: bootstrap failed`, err);
+    recordLog('bootstrap.failed', { error: err }, 'error');
   } finally {
     state.bootstrapping = false;
   }
@@ -67,9 +72,11 @@ export function waitForSdk() {
     stateFlag('isReady');
 
   if (typeof page.getWmeSdk === 'function' && (ready || page.SDK_INITIALIZED)) {
+    recordLog('bootstrap.readiness-detected', { ready, sdkInitialized: !!page.SDK_INITIALIZED });
     if (page.SDK_INITIALIZED) {
       page.SDK_INITIALIZED.then(bootstrap).catch((err) => {
         console.error(`${SCRIPT_NAME}: SDK initialization failed`, err);
+        recordLog('bootstrap.sdk-initialization-failed', { error: err }, 'error');
       });
     } else {
       bootstrap();

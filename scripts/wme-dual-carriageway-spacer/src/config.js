@@ -31,6 +31,7 @@ export const state = {
   ui: null,
   selectionTimer: null,
   lastSelectionKey: '',
+  lastLoggedSelectionKey: null,
   manualCenterlineLL: null,
   drawingCenterline: false,
 };
