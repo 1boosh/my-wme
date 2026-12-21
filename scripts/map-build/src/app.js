@@ -4549,7 +4549,102 @@ out geom qt;`;
      *   consistent in W.model.actionManager.
      */
 
-async function connectEndpointByOvershoot(ep, P, coords, target, near, memo, allowedNegativeTargetIds = null) {
+/**
+     * What it does:
+     *   Resolves WME's live `W.model.actionManager` from either sandbox or page scope.
+     * Why it exists:
+     *   Provides safe read/undo access for rolling back partial or desynced
+     *   SDK `addIntersection` mutations.
+     * What problem it solves:
+     *   Prevents broken intermediate actions from staying in action history
+     *   when WME throws React error #185 or leaves a split segment unlisted.
+     */
+    function getActionManagerHandle() {
+        const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+        return page?.W?.model?.actionManager || null;
+    }
+
+    /**
+     * What it does:
+     *   Returns the current number of recorded actions in `W.model.actionManager`,
+     *   or `null` if unavailable.
+     * Why it exists:
+     *   Snapshots the exact action-stack depth before mutating a T-junction.
+     * What problem it solves:
+     *   Ensures rollback only reverts actions pushed by the current attempt
+     *   and never touches earlier user edits.
+     */
+    function getActionStackLength(actionManager) {
+        if (!actionManager) return null;
+        try {
+            if (typeof actionManager.getActions === 'function') {
+                const actions = actionManager.getActions();
+                if (Array.isArray(actions)) return actions.length;
+            }
+            if (Array.isArray(actionManager._actions)) return actionManager._actions.length;
+        } catch (error) {
+            log('getActionStackLength failed:', error);
+        }
+        return null;
+    }
+
+    /**
+     * What it does:
+     *   Reverts `W.model.actionManager` step-by-step back to `targetLength`
+     *   using `undo()`, bounded by `maxUndos`, then yields briefly for WME/React.
+     * Why it exists:
+     *   Removes failed or partially applied `addIntersection` actions from
+     *   history instead of trying to repair them with follow-up mutations.
+     * What problem it solves:
+     *   Eliminates leftover untracked split segments (e.g. React error #185)
+     *   and desynced junction nodes (`NOT LISTED`) that break Save replay.
+     */
+    async function rollbackActionsTo(actionManager, targetLength, maxUndos = 10) {
+        if (!actionManager || typeof actionManager.undo !== 'function' || !Number.isFinite(targetLength)) {
+            return { ok: false, undone: 0, remaining: null };
+        }
+        let cur = getActionStackLength(actionManager);
+        let undone = 0;
+        while (cur != null && cur > targetLength && undone < maxUndos) {
+            try {
+                actionManager.undo();
+            } catch (error) {
+                log('rollbackActionsTo undo failed:', error);
+                break;
+            }
+            undone++;
+            const next = getActionStackLength(actionManager);
+            if (next == null || next >= cur) {
+                cur = next;
+                break;
+            }
+            cur = next;
+        }
+        if (undone > 0) await sleep(80);
+        return {
+            ok: cur === targetLength,
+            undone,
+            remaining: cur != null ? cur - targetLength : null
+        };
+    }
+
+    /**
+     * What it does:
+     *   Creates a T-junction by moving road end `ep` OVERSHOOT_M past `target`,
+     *   calling `addIntersectionPreservingRoadTypes()`, verifying bidirectional
+     *   node<->segment links on all resulting splits, and deleting the helper stub.
+     *   Rolls back via `W.model.actionManager.undo()` if WME throws after
+     *   mutating the model or leaves any split segment unlisted on its node.
+     * Why it exists:
+     *   SDK `addIntersection` requires two segments to genuinely cross rather than
+     *   touch at an endpoint (decision D3), and occasionally leaves desynced nodes
+     *   or aborts with React error #185 after partially splitting segments.
+     * What problem it solves:
+     *   Keeps `W.model.actionManager` free of broken partial splits and `NOT LISTED`
+     *   nodes, allows one clean retry after a full rollback, and keeps valid split
+     *   halves of real existing roads eligible via `allowedNegativeTargetIds`.
+     */
+    async function connectEndpointByOvershoot(ep, P, coords, target, near, memo, allowedNegativeTargetIds = null) {
         const nodes = sdk?.DataModel?.Nodes;
         const segments = wmeSegments();
         if (typeof nodes?.moveNode !== 'function') return { ok: false, reason: 'Nodes.moveNode() is unavailable.' };
@@ -4615,42 +4710,76 @@ async function connectEndpointByOvershoot(ep, P, coords, target, near, memo, all
             };
         }
 
+        const actionManager = getActionManagerHandle();
         const moveTo = async pt => await nodes.moveNode({ id: ep.nodeId, geometry: { type: 'Point', coordinates: pt } });
+        const MAX_ATTEMPTS = 2;
+        let result = null;
 
-        try {
-            await moveTo(Pout);
-        } catch (error) {
-            return { ok: false, reason: `moveNode failed: ${error?.message || error}` };
-        }
+        for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+            const actionsBefore = getActionStackLength(actionManager);
 
-        const [movedSeg, liveTarget] = await Promise.all([
-            liveSegment(ep.segmentId),
-            liveSegment(target.id)
-        ]);
-        if (!movedSeg || !liveTarget) {
-            try { await moveTo(P); } catch (e) { /* ignore */ }
-            return { ok: false, reason: 'Segments disappeared after moving the endpoint.' };
-        }
+            try {
+                await moveTo(Pout);
+            } catch (error) {
+                return { ok: false, reason: `moveNode failed: ${error?.message || error}` };
+            }
 
-        const result = await addIntersectionPreservingRoadTypes(
-            ep.segmentId, Number(target.id), Number(movedSeg.roadType), Number(liveTarget.roadType)
-        );
+            const [movedSeg, liveTarget] = await Promise.all([
+                liveSegment(ep.segmentId),
+                liveSegment(target.id)
+            ]);
+            if (!movedSeg || !liveTarget) {
+                const rb = await rollbackActionsTo(actionManager, actionsBefore);
+                if (!rb.ok) {
+                    try { await moveTo(P); } catch (e) { /* ignore */ }
+                }
+                return { ok: false, reason: 'Segments disappeared after moving the endpoint.' };
+            }
 
-        if (!result.ok) {
-            try { await moveTo(P); } catch (e) { /* ignore */ }
-            return { ok: false, reason: result.reason };
-        }
+            // Give WME/React a short flush window before addIntersection to reduce
+            // cascading render errors (#185) during consecutive batch junctions.
+            await sleep(80);
 
-        if (targetOwner) replaceCreatedSegmentId(targetOwner.value, Number(target.id), result.targetSplits);
+            result = await addIntersectionPreservingRoadTypes(
+                ep.segmentId, Number(target.id), Number(movedSeg.roadType), Number(liveTarget.roadType)
+            );
 
-        // 3.8.7 (temporary diagnostics): at a few T-junctions the new node
-        // ends up not listing the road that was just joined to it (the
-        // "broken segment" that is deleted at the end of the build). The
-        // per-step audit of 3.8.6 showed that it happens inside this very
-        // step. This writes down, straight after addIntersection and before
-        // the stub is deleted, what the SDK returned and what each piece is
-        // attached to, but only when a piece is missing from an end node.
-        {
+            if (!result.ok) {
+                const actionsAfter = getActionStackLength(actionManager);
+                const [srcNow, tgtNow] = await Promise.all([
+                    liveSegment(ep.segmentId),
+                    liveSegment(target.id)
+                ]);
+                const modelMutated =
+                    (actionsBefore != null && actionsAfter != null && actionsAfter > actionsBefore) ||
+                    !srcNow ||
+                    !tgtNow;
+
+                if (modelMutated) {
+                    const rb = await rollbackActionsTo(actionManager, actionsBefore);
+                    await runLog.add(
+                        `  T-ROLLBACK ${ep.segmentId} x ${target.id} at ${fmtPoint(Q)} after error (${result.reason}): ` +
+                        `${rb.ok ? `undid ${rb.undone} action(s)` : `incomplete (undid ${rb.undone})`}`
+                    );
+                    if (rb.ok && attempt + 1 < MAX_ATTEMPTS) {
+                        await sleep(120);
+                        continue;
+                    }
+                    return {
+                        ok: false,
+                        reason: `${result.reason} (${rb.ok ? 'rolled back cleanly' : 'rollback incomplete'})`
+                    };
+                }
+
+                const rb = await rollbackActionsTo(actionManager, actionsBefore);
+                if (!rb.ok) {
+                    try { await moveTo(P); } catch (e) { /* ignore */ }
+                }
+                return { ok: false, reason: result.reason };
+            }
+
+            // Check bidirectional node<->segment links straight after addIntersection
+            // and BEFORE deleting the stub or recording split ownership.
             const pieces = [...(result.sourceSplits || []), ...(result.targetSplits || [])].map(Number);
             const facts = [];
             for (const pid of pieces) {
@@ -4663,10 +4792,11 @@ async function connectEndpointByOvershoot(ep, P, coords, target, near, memo, all
                 }
                 facts.push(`${pid}[${ends.join(' -> ')}, ${lineLengthM(s?.geometry?.coordinates).toFixed(1)}m]`);
             }
+
             if (facts.some(fact => fact.includes('NOT LISTED'))) {
                 const fmt = list => (list || []).map(asLonLat).filter(Boolean).slice(0, 8)
                     .map(p => `${p[1].toFixed(7)},${p[0].toFixed(7)}`).join(' ; ');
-                await runLog.add(`  T-DEBUG source ${ep.segmentId} (${ep.atStart ? 'start' : 'end'} moved) x target ${target.id}`);
+                await runLog.add(`  T-DEBUG source ${ep.segmentId} (${ep.atStart ? 'start' : 'end'} moved) x target ${target.id} (attempt ${attempt + 1}/${MAX_ATTEMPTS})`);
                 await runLog.add(`    source splits: ${(result.sourceSplits || []).join(', ')} | target splits: ${(result.targetSplits || []).join(', ')}`);
                 await runLog.add(`    pieces: ${facts.join(' | ')}`);
                 await runLog.add(`    end was at ${fmtPoint(P)}, pushed to ${Pout[1].toFixed(7)},${Pout[0].toFixed(7)}, previous point ${fmtPoint(A)}, nearest on target ${fmtPoint(Q)}`);
@@ -4681,8 +4811,27 @@ async function connectEndpointByOvershoot(ep, P, coords, target, near, memo, all
                     const listed = await getNodeConnectedSegmentIds(nid);
                     await runLog.add(`    node ${nid} lists: ${listed.join(', ') || 'nothing'}`);
                 }
+
+                const rb = await rollbackActionsTo(actionManager, actionsBefore);
+                await runLog.add(
+                    `  T-ROLLBACK ${ep.segmentId} x ${target.id} at ${fmtPoint(Q)} after NOT LISTED node: ` +
+                    `${rb.ok ? `undid ${rb.undone} action(s)` : `incomplete (undid ${rb.undone})`}`
+                );
+                if (rb.ok && attempt + 1 < MAX_ATTEMPTS) {
+                    await sleep(120);
+                    continue;
+                }
+                return {
+                    ok: false,
+                    reason: `WME left a split segment unlisted on its node at ${fmtPoint(Q)} (${rb.ok ? 'rolled back cleanly' : 'rollback incomplete'})`
+                };
             }
+
+            // All split pieces are bidirectionally synced on their end nodes.
+            break;
         }
+
+        if (targetOwner) replaceCreatedSegmentId(targetOwner.value, Number(target.id), result.targetSplits);
 
         let warning = result.restoreFailures?.length
             ? `Road type restore failed: ${result.restoreFailures.join(' | ')}`
