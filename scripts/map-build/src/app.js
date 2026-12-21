@@ -4548,7 +4548,7 @@ out geom qt;`;
      *   `findStubSegment()`, and `deleteSegment()` sequentially so node links remain
      *   consistent in W.model.actionManager.
      */
-    async function connectEndpointByOvershoot(ep, P, coords, target, near, memo) {
+async function connectEndpointByOvershoot(ep, P, coords, target, near, memo) {
         const nodes = sdk?.DataModel?.Nodes;
         const segments = wmeSegments();
         if (typeof nodes?.moveNode !== 'function') return { ok: false, reason: 'Nodes.moveNode() is unavailable.' };
@@ -4591,6 +4591,25 @@ out geom qt;`;
             Q[1] + outward * ny * TOPO.OVERSHOOT_M / m.y
         ];
 
+        /*
+         * What it does:
+         *   Checks ownership before moving the endpoint node when the target
+         *   segment has a negative (unsaved) WME ID.
+         * Why it exists:
+         *   Ensures the script never dispatches moveNode() or addIntersection()
+         *   against an untracked newly created or orphaned segment.
+         * What problem it solves:
+         *   Prevents cascading node/segment desyncs, React error #185 aborts,
+         *   and HTTP 406 code 603 save failures from splitting orphaned stubs.
+         */
+        const targetOwner = findCreatedOwner(target.id);
+        if (Number(target.id) < 0 && !targetOwner) {
+            return {
+                ok: false,
+                reason: `target segment ${target.id} is an untracked unsaved segment`
+            };
+        }
+
         const moveTo = async pt => await nodes.moveNode({ id: ep.nodeId, geometry: { type: 'Point', coordinates: pt } });
 
         try {
@@ -4608,7 +4627,6 @@ out geom qt;`;
             return { ok: false, reason: 'Segments disappeared after moving the endpoint.' };
         }
 
-        const targetOwner = findCreatedOwner(target.id);
         const result = await addIntersectionPreservingRoadTypes(
             ep.segmentId, Number(target.id), Number(movedSeg.roadType), Number(liveTarget.roadType)
         );
@@ -4689,7 +4707,7 @@ out geom qt;`;
         log('T-junction created:', { segment: ep.segmentId, target: target.id, stubId });
         return { ok: true, warning };
     }
-
+   
     /* ---------------- 7e. end-to-end joins ----------------
        Two road ENDS that must share a node. The SDK has no method that
        merges two nodes, so when the target end is a dead end we:
@@ -5938,34 +5956,71 @@ out geom qt;`;
         return false;
     }
 
-    /**
-     * What it does:
-     *   Joins newly drawn roads to existing WME roads when BATCH.TOUCH_EXISTING_ROADS
-     *   is enabled, using Section 1 safety limits (END_REACH_M, END_TRIM_M,
-     *   NODE_KEEP_M, MIN_LEFT_M, MIN_ANGLE_DEG, NO_JOIN_TYPES,
-     *   EXISTING_END_GAP_M, OLD_POINT_CLEAR_M).
-     * Why it exists:
-     *   Provides opt-in connection to existing roads without retyping or
-     *   shortening existing segments (decision D4).
-     * What problem it solves:
-     *   Awaits all async WME SDK DataModel/State getters and segment mutations
-     *   sequentially so actionManager history remains valid on Save.
-     */
-    async function connectToExistingSafely(network, stats, memo) {
+async function connectToExistingSafely(network, stats, memo) {
         const userInfo = await safeAsyncCall(() => sdk.State.getUserInfo(), null);
         const userRank = userInfo?.rank != null ? Number(userInfo.rank) : NaN;
+        const reportedUntracked = new Set();
 
-        // Existing roads a new road may be joined to at all (rule 5).
-        // Read again before every step: a split gives the pieces new ids.
+        /*
+         * What it does:
+         *   Returns only real persisted WME segments (positive IDs) eligible
+         *   to be joined to newly drawn roads, and warns once per untracked
+         *   negative-ID segment encountered in the model.
+         * Why it exists:
+         *   Defines the single source of truth for "existing" roads during
+         *   connectToExistingSafely().
+         * What problem it solves:
+         *   Prevents newly created or orphaned negative-ID segments (such as
+         *   -1511476855, -468139495, -1511725940) from being treated as existing
+         *   WME roads and split repeatedly in the action history.
+         */
         const existingNow = async () => {
             const createdIds = getCreatedSegmentIdSet();
             const all = await allSegments();
-            return all.filter(s =>
-                Array.isArray(s?.geometry?.coordinates) && s.geometry.coordinates.length >= 2 &&
-                !createdIds.has(Number(s.id)) &&
-                !NO_JOIN_TYPES.has(Number(s.roadType)) &&
-                segmentElevation(s) === 0
-            );
+            const existing = [];
+            for (const s of all) {
+                const sid = Number(s?.id);
+                if (!Array.isArray(s?.geometry?.coordinates) || s.geometry.coordinates.length < 2) continue;
+                if (createdIds.has(sid)) continue;
+                if (!Number.isFinite(sid) || sid <= 0) {
+                    if (Number.isFinite(sid) && !reportedUntracked.has(sid)) {
+                        reportedUntracked.add(sid);
+                        stats.warnings.push(
+                            `Skipped untracked unsaved segment ${sid} while checking existing roads. Inspect it by hand.`
+                        );
+                    }
+                    continue;
+                }
+                if (NO_JOIN_TYPES.has(Number(s.roadType))) continue;
+                if (segmentElevation(s) !== 0) continue;
+                existing.push(s);
+            }
+            return existing;
+        };
+
+        /*
+         * What it does:
+         *   Verifies that both end nodes of a segment are loaded and explicitly
+         *   list that segment ID in their connected segment lists.
+         * Why it exists:
+         *   Pre-validates the node<->segment bidirectional link invariant before
+         *   any splitSegment(), moveNode(), or addIntersection() action runs.
+         * What problem it solves:
+         *   Prevents compounding mutations onto already-desynced nodes (like
+         *   node -438950205 missing a segment) that trigger HTTP 406 code 603
+         *   ("Container has no generated ID for property segmentID") on save.
+         */
+        const hasSyncedEndNodes = async seg => {
+            const sid = Number(seg?.id);
+            if (!seg || !Number.isFinite(sid)) return false;
+            const from = segmentEndNodeId(seg, true);
+            const to = segmentEndNodeId(seg, false);
+            if (from == null || to == null) return false;
+            const [fromConn, toConn] = await Promise.all([
+                getNodeConnectedSegmentIds(from),
+                getNodeConnectedSegmentIds(to)
+            ]);
+            return fromConn.includes(sid) && toConn.includes(sid);
         };
 
         // Angle between two lines near a point, 0..90 degrees.
@@ -5994,6 +6049,9 @@ out geom qt;`;
                 memo.unloaded.add(Number(t.id));
                 return 'one of its ends is outside the loaded map';
             }
+            if (!(await hasSyncedEndNodes(t))) {
+                return `segment ${t.id} is not listed on one of its end nodes`;
+            }
             if (t.junctionId != null) return 'it is part of a roundabout';
             if (Number.isFinite(userRank) && Number(t.lockRank ?? 0) > userRank) return 'it is locked above your rank';
             if (Math.min(distanceM(at, tc[0]), distanceM(at, tc[tc.length - 1])) < NODE_KEEP_M) {
@@ -6012,6 +6070,12 @@ out geom qt;`;
             const coords = seg?.geometry?.coordinates || [];
             const line = coords.map(asLonLat).filter(Boolean);
             if (line.length < 2 || line.length !== coords.length || isGradeSeparated(seg)) return;
+            if (!(await hasSyncedEndNodes(seg))) {
+                stats.warnings.push(
+                    `New road ${ep.segmentId} was not joined: one of its end nodes does not list it. Check it by hand.`
+                );
+                return;
+            }
             if (!(await ensureNoClosedLoopSegment(ep.segmentId, stats)) || !(await liveSegment(ep.segmentId))) return;
             if (!ep.atStart) line.reverse(); // line[0] is the free end
 
@@ -6142,6 +6206,8 @@ out geom qt;`;
             const A = asLonLat(atStart ? tc[1] : tc[tc.length - 2]);
             let why = '';
             if (!(await segmentNodesLoaded(t))) why = 'one of its ends is outside the loaded map';
+            else if (!(await hasSyncedEndNodes(t))) why = `segment ${t.id} is not listed on one of its end nodes`;
+            else if (!(await hasSyncedEndNodes(s))) why = `new segment ${s.id} is not listed on one of its end nodes`;
             else if (t.junctionId != null) why = 'it is part of a roundabout';
             else if (Number.isFinite(userRank) && Number(t.lockRank ?? 0) > userRank) why = 'it is locked above your rank';
             else if (Math.min(near.distToStart, near.distToEnd) < NODE_KEEP_M) {
@@ -6190,6 +6256,14 @@ out geom qt;`;
                         if (!cross) continue;
                         const place = fmtPoint(cross.coordinates);
                         if (leftAlone.has(place)) continue;
+
+                        if (!(await hasSyncedEndNodes(s)) || !(await hasSyncedEndNodes(t))) {
+                            leftAlone.add(place);
+                            stats.warnings.push(
+                                `A new road crosses existing road ${t.id} at ${place} and was skipped because an end node does not list its segment. Make that junction by hand.`
+                            );
+                            continue;
+                        }
 
                         // If the new road is a closed loop (from === to), split it in its middle first.
                         if (!(await ensureNoClosedLoopSegment(sid, stats))) {
