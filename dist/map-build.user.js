@@ -2883,6 +2883,13 @@ out geom qt;`;
         Q[0] + outward * nx * TOPO.OVERSHOOT_M / m.x,
         Q[1] + outward * ny * TOPO.OVERSHOOT_M / m.y
       ];
+      const targetOwner = findCreatedOwner(target.id);
+      if (Number(target.id) < 0 && !targetOwner) {
+        return {
+          ok: false,
+          reason: `target segment ${target.id} is an untracked unsaved segment`
+        };
+      }
       const moveTo = async (pt) => await nodes.moveNode({ id: ep.nodeId, geometry: { type: "Point", coordinates: pt } });
       try {
         await moveTo(Pout);
@@ -2900,7 +2907,6 @@ out geom qt;`;
         }
         return { ok: false, reason: "Segments disappeared after moving the endpoint." };
       }
-      const targetOwner = findCreatedOwner(target.id);
       const result = await addIntersectionPreservingRoadTypes(
         ep.segmentId,
         Number(target.id),
@@ -3961,12 +3967,41 @@ out geom qt;`;
     async function connectToExistingSafely(network, stats, memo) {
       const userInfo = await safeAsyncCall(() => sdk.State.getUserInfo(), null);
       const userRank = userInfo?.rank != null ? Number(userInfo.rank) : NaN;
+      const reportedUntracked = /* @__PURE__ */ new Set();
       const existingNow = async () => {
         const createdIds = getCreatedSegmentIdSet();
         const all = await allSegments();
-        return all.filter(
-          (s) => Array.isArray(s?.geometry?.coordinates) && s.geometry.coordinates.length >= 2 && !createdIds.has(Number(s.id)) && !NO_JOIN_TYPES.has(Number(s.roadType)) && segmentElevation(s) === 0
-        );
+        const existing = [];
+        for (const s of all) {
+          const sid = Number(s?.id);
+          if (!Array.isArray(s?.geometry?.coordinates) || s.geometry.coordinates.length < 2) continue;
+          if (createdIds.has(sid)) continue;
+          if (!Number.isFinite(sid) || sid <= 0) {
+            if (Number.isFinite(sid) && !reportedUntracked.has(sid)) {
+              reportedUntracked.add(sid);
+              stats.warnings.push(
+                `Skipped untracked unsaved segment ${sid} while checking existing roads. Inspect it by hand.`
+              );
+            }
+            continue;
+          }
+          if (NO_JOIN_TYPES.has(Number(s.roadType))) continue;
+          if (segmentElevation(s) !== 0) continue;
+          existing.push(s);
+        }
+        return existing;
+      };
+      const hasSyncedEndNodes = async (seg) => {
+        const sid = Number(seg?.id);
+        if (!seg || !Number.isFinite(sid)) return false;
+        const from = segmentEndNodeId(seg, true);
+        const to = segmentEndNodeId(seg, false);
+        if (from == null || to == null) return false;
+        const [fromConn, toConn] = await Promise.all([
+          getNodeConnectedSegmentIds(from),
+          getNodeConnectedSegmentIds(to)
+        ]);
+        return fromConn.includes(sid) && toConn.includes(sid);
       };
       const angleAt = (lineA, lineB, at) => {
         const direction = (line) => {
@@ -3990,6 +4025,9 @@ out geom qt;`;
           memo.unloaded.add(Number(t.id));
           return "one of its ends is outside the loaded map";
         }
+        if (!await hasSyncedEndNodes(t)) {
+          return `segment ${t.id} is not listed on one of its end nodes`;
+        }
         if (t.junctionId != null) return "it is part of a roundabout";
         if (Number.isFinite(userRank) && Number(t.lockRank ?? 0) > userRank) return "it is locked above your rank";
         if (Math.min(distanceM(at, tc[0]), distanceM(at, tc[tc.length - 1])) < NODE_KEEP_M) {
@@ -4005,6 +4043,12 @@ out geom qt;`;
         const coords = seg?.geometry?.coordinates || [];
         const line = coords.map(asLonLat).filter(Boolean);
         if (line.length < 2 || line.length !== coords.length || isGradeSeparated(seg)) return;
+        if (!await hasSyncedEndNodes(seg)) {
+          stats.warnings.push(
+            `New road ${ep.segmentId} was not joined: one of its end nodes does not list it. Check it by hand.`
+          );
+          return;
+        }
         if (!await ensureNoClosedLoopSegment(ep.segmentId, stats) || !await liveSegment(ep.segmentId)) return;
         if (!ep.atStart) line.reverse();
         const P = line[0];
@@ -4112,6 +4156,8 @@ out geom qt;`;
         const A = asLonLat(atStart ? tc[1] : tc[tc.length - 2]);
         let why = "";
         if (!await segmentNodesLoaded(t)) why = "one of its ends is outside the loaded map";
+        else if (!await hasSyncedEndNodes(t)) why = `segment ${t.id} is not listed on one of its end nodes`;
+        else if (!await hasSyncedEndNodes(s)) why = `new segment ${s.id} is not listed on one of its end nodes`;
         else if (t.junctionId != null) why = "it is part of a roundabout";
         else if (Number.isFinite(userRank) && Number(t.lockRank ?? 0) > userRank) why = "it is locked above your rank";
         else if (Math.min(near.distToStart, near.distToEnd) < NODE_KEEP_M) {
@@ -4158,6 +4204,13 @@ out geom qt;`;
                 if (!cross) continue;
                 const place = fmtPoint(cross.coordinates);
                 if (leftAlone.has(place)) continue;
+                if (!await hasSyncedEndNodes(s) || !await hasSyncedEndNodes(t)) {
+                  leftAlone.add(place);
+                  stats.warnings.push(
+                    `A new road crosses existing road ${t.id} at ${place} and was skipped because an end node does not list its segment. Make that junction by hand.`
+                  );
+                  continue;
+                }
                 if (!await ensureNoClosedLoopSegment(sid, stats)) {
                   leftAlone.add(place);
                   stats.warnings.push(
