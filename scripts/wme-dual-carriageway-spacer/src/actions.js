@@ -356,6 +356,33 @@ function easeChainAtNodes(chain, shiftedLL, nodeIds, proj) {
     }
   }
 
+  // What it does: Drops generated easing stations that would be within 5 m of an existing
+  // geometry vertex or another retained station, while preserving all original vertices.
+  // Why it exists: Nearby fixed junctions and uneven WME geometry can create duplicate-like
+  // samples when multiple 10/20/30 m easing offsets overlap.
+  // What problem it solves: Prevents unnecessary close geometry points and visible kinks without
+  // changing existing road vertices or the shared node coordinates.
+  const minimumEasingPointSpacing = 5;
+  const originalStations = cumulative;
+  const spacedStations = [];
+  for (const entry of uniqueStations) {
+    if (entry.oldIndices.length) {
+      spacedStations.push(entry);
+      continue;
+    }
+    const nearOriginal = originalStations.some(
+      (distance) => Math.abs(distance - entry.distance) < minimumEasingPointSpacing
+    );
+    const previous = spacedStations[spacedStations.length - 1];
+    if (
+      nearOriginal ||
+      (previous && entry.distance - previous.distance < minimumEasingPointSpacing)
+    ) {
+      continue;
+    }
+    spacedStations.push(entry);
+  }
+
   const sample = (points, station) => {
     let index = 1;
     while (index < cumulative.length - 1 && station > cumulative[index]) index++;
@@ -367,7 +394,7 @@ function easeChainAtNodes(chain, shiftedLL, nodeIds, proj) {
     ];
   };
   const oldToNew = new Map();
-  const newLL = uniqueStations.map((entry, newIndex) => {
+  const newLL = spacedStations.map((entry, newIndex) => {
     for (const oldIndex of entry.oldIndices) oldToNew.set(oldIndex, newIndex);
     const original = sample(baseXY, entry.distance);
     const shifted = sample(shiftedXY, entry.distance);
@@ -383,7 +410,7 @@ function easeChainAtNodes(chain, shiftedLL, nodeIds, proj) {
   return {
     chain: {
       ...chain,
-      ll: uniqueStations.map((entry) => proj.toLL(sample(baseXY, entry.distance))),
+      ll: spacedStations.map((entry) => proj.toLL(sample(baseXY, entry.distance))),
       order: chain.order.map((entry) => ({ ...entry, start: remap(entry.start), end: remap(entry.end) })),
       nodeIdx: new Map([...chain.nodeIdx].map(([nodeId, index]) => [nodeId, remap(index)])),
     },

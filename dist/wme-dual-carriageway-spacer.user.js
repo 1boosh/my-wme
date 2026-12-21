@@ -1028,6 +1028,23 @@
         uniqueStations.push({ distance: entry.distance, oldIndices: entry.oldIndices.slice() });
       }
     }
+    const minimumEasingPointSpacing = 5;
+    const originalStations = cumulative;
+    const spacedStations = [];
+    for (const entry of uniqueStations) {
+      if (entry.oldIndices.length) {
+        spacedStations.push(entry);
+        continue;
+      }
+      const nearOriginal = originalStations.some(
+        (distance) => Math.abs(distance - entry.distance) < minimumEasingPointSpacing
+      );
+      const previous = spacedStations[spacedStations.length - 1];
+      if (nearOriginal || previous && entry.distance - previous.distance < minimumEasingPointSpacing) {
+        continue;
+      }
+      spacedStations.push(entry);
+    }
     const sample = (points, station) => {
       let index = 1;
       while (index < cumulative.length - 1 && station > cumulative[index]) index++;
@@ -1039,7 +1056,7 @@
       ];
     };
     const oldToNew = /* @__PURE__ */ new Map();
-    const newLL = uniqueStations.map((entry, newIndex) => {
+    const newLL = spacedStations.map((entry, newIndex) => {
       for (const oldIndex of entry.oldIndices) oldToNew.set(oldIndex, newIndex);
       const original = sample(baseXY, entry.distance);
       const shifted = sample(shiftedXY2, entry.distance);
@@ -1055,7 +1072,7 @@
     return {
       chain: {
         ...chain,
-        ll: uniqueStations.map((entry) => proj.toLL(sample(baseXY, entry.distance))),
+        ll: spacedStations.map((entry) => proj.toLL(sample(baseXY, entry.distance))),
         order: chain.order.map((entry) => ({ ...entry, start: remap(entry.start), end: remap(entry.end) })),
         nodeIdx: new Map([...chain.nodeIdx].map(([nodeId, index]) => [nodeId, remap(index)]))
       },
