@@ -2852,6 +2852,51 @@ out geom qt;`;
       }
       return best ? best.id : null;
     }
+    function getActionManagerHandle() {
+      const page = typeof unsafeWindow !== "undefined" ? unsafeWindow : window;
+      return page?.W?.model?.actionManager || null;
+    }
+    function getActionStackLength(actionManager) {
+      if (!actionManager) return null;
+      try {
+        if (typeof actionManager.getActions === "function") {
+          const actions = actionManager.getActions();
+          if (Array.isArray(actions)) return actions.length;
+        }
+        if (Array.isArray(actionManager._actions)) return actionManager._actions.length;
+      } catch (error) {
+        log("getActionStackLength failed:", error);
+      }
+      return null;
+    }
+    async function rollbackActionsTo(actionManager, targetLength, maxUndos = 10) {
+      if (!actionManager || typeof actionManager.undo !== "function" || !Number.isFinite(targetLength)) {
+        return { ok: false, undone: 0, remaining: null };
+      }
+      let cur = getActionStackLength(actionManager);
+      let undone = 0;
+      while (cur != null && cur > targetLength && undone < maxUndos) {
+        try {
+          actionManager.undo();
+        } catch (error) {
+          log("rollbackActionsTo undo failed:", error);
+          break;
+        }
+        undone++;
+        const next = getActionStackLength(actionManager);
+        if (next == null || next >= cur) {
+          cur = next;
+          break;
+        }
+        cur = next;
+      }
+      if (undone > 0) await sleep(80);
+      return {
+        ok: cur === targetLength,
+        undone,
+        remaining: cur != null ? cur - targetLength : null
+      };
+    }
     async function connectEndpointByOvershoot(ep, P, coords, target, near, memo, allowedNegativeTargetIds = null) {
       const nodes = sdk?.DataModel?.Nodes;
       const segments = wmeSegments();
@@ -2891,38 +2936,68 @@ out geom qt;`;
           reason: `target segment ${target.id} at ${fmtPoint(Q)} is an untracked unsaved segment`
         };
       }
+      const actionManager = getActionManagerHandle();
       const moveTo = async (pt) => await nodes.moveNode({ id: ep.nodeId, geometry: { type: "Point", coordinates: pt } });
-      try {
-        await moveTo(Pout);
-      } catch (error) {
-        return { ok: false, reason: `moveNode failed: ${error?.message || error}` };
-      }
-      const [movedSeg, liveTarget] = await Promise.all([
-        liveSegment(ep.segmentId),
-        liveSegment(target.id)
-      ]);
-      if (!movedSeg || !liveTarget) {
+      const MAX_ATTEMPTS = 2;
+      let result = null;
+      for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+        const actionsBefore = getActionStackLength(actionManager);
         try {
-          await moveTo(P);
-        } catch (e) {
+          await moveTo(Pout);
+        } catch (error) {
+          return { ok: false, reason: `moveNode failed: ${error?.message || error}` };
         }
-        return { ok: false, reason: "Segments disappeared after moving the endpoint." };
-      }
-      const result = await addIntersectionPreservingRoadTypes(
-        ep.segmentId,
-        Number(target.id),
-        Number(movedSeg.roadType),
-        Number(liveTarget.roadType)
-      );
-      if (!result.ok) {
-        try {
-          await moveTo(P);
-        } catch (e) {
+        const [movedSeg, liveTarget] = await Promise.all([
+          liveSegment(ep.segmentId),
+          liveSegment(target.id)
+        ]);
+        if (!movedSeg || !liveTarget) {
+          const rb = await rollbackActionsTo(actionManager, actionsBefore);
+          if (!rb.ok) {
+            try {
+              await moveTo(P);
+            } catch (e) {
+            }
+          }
+          return { ok: false, reason: "Segments disappeared after moving the endpoint." };
         }
-        return { ok: false, reason: result.reason };
-      }
-      if (targetOwner) replaceCreatedSegmentId(targetOwner.value, Number(target.id), result.targetSplits);
-      {
+        await sleep(80);
+        result = await addIntersectionPreservingRoadTypes(
+          ep.segmentId,
+          Number(target.id),
+          Number(movedSeg.roadType),
+          Number(liveTarget.roadType)
+        );
+        if (!result.ok) {
+          const actionsAfter = getActionStackLength(actionManager);
+          const [srcNow, tgtNow] = await Promise.all([
+            liveSegment(ep.segmentId),
+            liveSegment(target.id)
+          ]);
+          const modelMutated = actionsBefore != null && actionsAfter != null && actionsAfter > actionsBefore || !srcNow || !tgtNow;
+          if (modelMutated) {
+            const rb2 = await rollbackActionsTo(actionManager, actionsBefore);
+            await runLog.add(
+              `  T-ROLLBACK ${ep.segmentId} x ${target.id} at ${fmtPoint(Q)} after error (${result.reason}): ${rb2.ok ? `undid ${rb2.undone} action(s)` : `incomplete (undid ${rb2.undone})`}`
+            );
+            if (rb2.ok && attempt + 1 < MAX_ATTEMPTS) {
+              await sleep(120);
+              continue;
+            }
+            return {
+              ok: false,
+              reason: `${result.reason} (${rb2.ok ? "rolled back cleanly" : "rollback incomplete"})`
+            };
+          }
+          const rb = await rollbackActionsTo(actionManager, actionsBefore);
+          if (!rb.ok) {
+            try {
+              await moveTo(P);
+            } catch (e) {
+            }
+          }
+          return { ok: false, reason: result.reason };
+        }
         const pieces = [...result.sourceSplits || [], ...result.targetSplits || []].map(Number);
         const facts = [];
         for (const pid of pieces) {
@@ -2937,7 +3012,7 @@ out geom qt;`;
         }
         if (facts.some((fact) => fact.includes("NOT LISTED"))) {
           const fmt = (list) => (list || []).map(asLonLat).filter(Boolean).slice(0, 8).map((p) => `${p[1].toFixed(7)},${p[0].toFixed(7)}`).join(" ; ");
-          await runLog.add(`  T-DEBUG source ${ep.segmentId} (${ep.atStart ? "start" : "end"} moved) x target ${target.id}`);
+          await runLog.add(`  T-DEBUG source ${ep.segmentId} (${ep.atStart ? "start" : "end"} moved) x target ${target.id} (attempt ${attempt + 1}/${MAX_ATTEMPTS})`);
           await runLog.add(`    source splits: ${(result.sourceSplits || []).join(", ")} | target splits: ${(result.targetSplits || []).join(", ")}`);
           await runLog.add(`    pieces: ${facts.join(" | ")}`);
           await runLog.add(`    end was at ${fmtPoint(P)}, pushed to ${Pout[1].toFixed(7)},${Pout[0].toFixed(7)}, previous point ${fmtPoint(A)}, nearest on target ${fmtPoint(Q)}`);
@@ -2952,8 +3027,22 @@ out geom qt;`;
             const listed = await getNodeConnectedSegmentIds(nid);
             await runLog.add(`    node ${nid} lists: ${listed.join(", ") || "nothing"}`);
           }
+          const rb = await rollbackActionsTo(actionManager, actionsBefore);
+          await runLog.add(
+            `  T-ROLLBACK ${ep.segmentId} x ${target.id} at ${fmtPoint(Q)} after NOT LISTED node: ${rb.ok ? `undid ${rb.undone} action(s)` : `incomplete (undid ${rb.undone})`}`
+          );
+          if (rb.ok && attempt + 1 < MAX_ATTEMPTS) {
+            await sleep(120);
+            continue;
+          }
+          return {
+            ok: false,
+            reason: `WME left a split segment unlisted on its node at ${fmtPoint(Q)} (${rb.ok ? "rolled back cleanly" : "rollback incomplete"})`
+          };
         }
+        break;
       }
+      if (targetOwner) replaceCreatedSegmentId(targetOwner.value, Number(target.id), result.targetSplits);
       let warning = result.restoreFailures?.length ? `Road type restore failed: ${result.restoreFailures.join(" | ")}` : null;
       const stubId = await findStubSegment(result.sourceSplits, Pout);
       if (stubId != null) {
