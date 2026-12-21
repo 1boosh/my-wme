@@ -62,7 +62,7 @@
       { id: 8, label: "Off-road / Not maintained" }
     ];
     const ALL_STREETS_ZOOM = 16;
-    const CLIP_MIN_PIECE_M = 20;
+    const CLIP_MIN_PIECE_M = 7;
     const COMPARE_GRID_CELL_DEGREES = 5e-3;
     const CENTER_MATCH_MAX_M = 40;
     const ALONG_ANGLE_COS_MIN = 0.87;

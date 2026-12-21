@@ -404,7 +404,7 @@ export function init() {
     /* ---------------- scan thresholds (Section 5) ---------------- */
 
     const ALL_STREETS_ZOOM = 16;             // WME loads every street only from this zoom
-    const CLIP_MIN_PIECE_M = 20;             // less than this inside the area = not a road of this area
+    const CLIP_MIN_PIECE_M = 7;             // less than this inside the area = not a road of this area
     const COMPARE_GRID_CELL_DEGREES = 0.005; // spatial grid cell size (~550 m) for fast centre lookup
     const CENTER_MATCH_MAX_M = 40;           // max distance from inside centre to a WME vertex in step 2
     const ALONG_ANGLE_COS_MIN = 0.87;        // cos(30 deg): min direction alignment for "runs along"
