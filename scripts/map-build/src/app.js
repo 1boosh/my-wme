@@ -4548,7 +4548,8 @@ out geom qt;`;
      *   `findStubSegment()`, and `deleteSegment()` sequentially so node links remain
      *   consistent in W.model.actionManager.
      */
-async function connectEndpointByOvershoot(ep, P, coords, target, near, memo) {
+
+async function connectEndpointByOvershoot(ep, P, coords, target, near, memo, allowedNegativeTargetIds = null) {
         const nodes = sdk?.DataModel?.Nodes;
         const segments = wmeSegments();
         if (typeof nodes?.moveNode !== 'function') return { ok: false, reason: 'Nodes.moveNode() is unavailable.' };
@@ -4594,19 +4595,23 @@ async function connectEndpointByOvershoot(ep, P, coords, target, near, memo) {
         /*
          * What it does:
          *   Checks ownership before moving the endpoint node when the target
-         *   segment has a negative (unsaved) WME ID.
+         *   segment has a negative (unsaved) WME ID, allowing split halves of
+         *   real existing roads tracked in `allowedNegativeTargetIds`.
          * Why it exists:
-         *   Ensures the script never dispatches moveNode() or addIntersection()
-         *   against an untracked newly created or orphaned segment.
+         *   Distinguishes valid unsaved halves of real existing roads from
+         *   orphaned or untracked temporary segments before mutating topology.
          * What problem it solves:
-         *   Prevents cascading node/segment desyncs, React error #185 aborts,
-         *   and HTTP 406 code 603 save failures from splitting orphaned stubs.
+         *   Restores full connections to split existing roads while still
+         *   blocking cascading desyncs and HTTP 406 code 603 save failures.
          */
         const targetOwner = findCreatedOwner(target.id);
-        if (Number(target.id) < 0 && !targetOwner) {
+        const isKnownExistingSplit =
+            allowedNegativeTargetIds instanceof Set &&
+            allowedNegativeTargetIds.has(Number(target.id));
+        if (Number(target.id) < 0 && !targetOwner && !isKnownExistingSplit) {
             return {
                 ok: false,
-                reason: `target segment ${target.id} is an untracked unsaved segment`
+                reason: `target segment ${target.id} at ${fmtPoint(Q)} is an untracked unsaved segment`
             };
         }
 
@@ -4705,7 +4710,7 @@ async function connectEndpointByOvershoot(ep, P, coords, target, near, memo) {
         }
 
         log('T-junction created:', { segment: ep.segmentId, target: target.id, stubId });
-        return { ok: true, warning };
+        return { ok: true, warning, targetSplits: result.targetSplits || [] };
     }
    
     /* ---------------- 7e. end-to-end joins ----------------
@@ -5963,16 +5968,42 @@ async function connectToExistingSafely(network, stats, memo) {
 
         /*
          * What it does:
-         *   Returns only real persisted WME segments (positive IDs) eligible
-         *   to be joined to newly drawn roads, and warns once per untracked
-         *   negative-ID segment encountered in the model.
+         *   Tracks negative-ID split halves created when splitting real existing
+         *   WME roads during this connect pass.
          * Why it exists:
-         *   Defines the single source of truth for "existing" roads during
-         *   connectToExistingSafely().
+         *   WME assigns negative temporary IDs to both halves of a split
+         *   existing segment, so ID sign alone cannot distinguish them from
+         *   orphaned segments.
          * What problem it solves:
-         *   Prevents newly created or orphaned negative-ID segments (such as
-         *   -1511476855, -468139495, -1511725940) from being treated as existing
-         *   WME roads and split repeatedly in the action history.
+         *   Prevents the script from skipping remaining connections after the
+         *   first split on an existing road (which previously left OPEN ENDs).
+         */
+        const existingSplitIds = new Set();
+        const registerExistingSplits = (oldId, newIds) => {
+            existingSplitIds.delete(Number(oldId));
+            for (const raw of newIds || []) {
+                const n = Number(raw);
+                if (Number.isFinite(n)) existingSplitIds.add(n);
+            }
+        };
+
+        const segmentMidPoint = s => {
+            const c = s?.geometry?.coordinates;
+            if (!Array.isArray(c) || !c.length) return null;
+            return asLonLat(c[Math.floor(c.length / 2)]);
+        };
+
+        /*
+         * What it does:
+         *   Returns real persisted WME segments (positive IDs) plus tracked
+         *   split halves of those existing roads (`existingSplitIds`). Warns
+         *   once with coordinates (so the UI Show button works) for any
+         *   untracked negative-ID segment.
+         * Why it exists:
+         *   Single source of truth for eligible existing-road targets.
+         * What problem it solves:
+         *   Allows multi-road junctions along a split existing road while
+         *   excluding orphaned stubs and keeping log Show links clickable.
          */
         const existingNow = async () => {
             const createdIds = getCreatedSegmentIdSet();
@@ -5982,11 +6013,14 @@ async function connectToExistingSafely(network, stats, memo) {
                 const sid = Number(s?.id);
                 if (!Array.isArray(s?.geometry?.coordinates) || s.geometry.coordinates.length < 2) continue;
                 if (createdIds.has(sid)) continue;
-                if (!Number.isFinite(sid) || sid <= 0) {
+                const isExisting = sid > 0 || existingSplitIds.has(sid);
+                if (!Number.isFinite(sid) || !isExisting) {
                     if (Number.isFinite(sid) && !reportedUntracked.has(sid)) {
                         reportedUntracked.add(sid);
+                        const at = segmentMidPoint(s);
+                        const place = at ? ` at ${fmtPoint(at)}` : '';
                         stats.warnings.push(
-                            `Skipped untracked unsaved segment ${sid} while checking existing roads. Inspect it by hand.`
+                            `Skipped untracked unsaved segment ${sid}${place} while checking existing roads. Inspect it by hand.`
                         );
                     }
                     continue;
@@ -6006,9 +6040,8 @@ async function connectToExistingSafely(network, stats, memo) {
          *   Pre-validates the node<->segment bidirectional link invariant before
          *   any splitSegment(), moveNode(), or addIntersection() action runs.
          * What problem it solves:
-         *   Prevents compounding mutations onto already-desynced nodes (like
-         *   node -438950205 missing a segment) that trigger HTTP 406 code 603
-         *   ("Container has no generated ID for property segmentID") on save.
+         *   Prevents compounding mutations onto already-desynced nodes that
+         *   trigger HTTP 406 code 603 save failures.
          */
         const hasSyncedEndNodes = async seg => {
             const sid = Number(seg?.id);
@@ -6071,8 +6104,10 @@ async function connectToExistingSafely(network, stats, memo) {
             const line = coords.map(asLonLat).filter(Boolean);
             if (line.length < 2 || line.length !== coords.length || isGradeSeparated(seg)) return;
             if (!(await hasSyncedEndNodes(seg))) {
+                const at = segmentMidPoint(seg);
+                const place = at ? ` at ${fmtPoint(at)}` : '';
                 stats.warnings.push(
-                    `New road ${ep.segmentId} was not joined: one of its end nodes does not list it. Check it by hand.`
+                    `New road ${ep.segmentId}${place} was not joined: one of its end nodes does not list it. Check it by hand.`
                 );
                 return;
             }
@@ -6129,9 +6164,10 @@ async function connectToExistingSafely(network, stats, memo) {
                 }
                 const near = nearestPointOnLine(best.at, tc);
                 const r = near
-                    ? await connectEndpointByOvershoot(ep, P, coords, best.t, near, memo)
+                    ? await connectEndpointByOvershoot(ep, P, coords, best.t, near, memo, existingSplitIds)
                     : { ok: false, reason: 'no point found on the existing road' };
                 if (r.ok) {
+                    registerExistingSplits(best.t.id, r.targetSplits);
                     stats.endpointConnections++;
                     if (r.warning) stats.warnings.push(r.warning);
                     return;
@@ -6219,7 +6255,7 @@ async function connectToExistingSafely(network, stats, memo) {
 
             if (!why) {
                 const r = await connectEndpointByOvershoot(
-                    { segmentId: Number(t.id), nodeId, atStart, owner: null }, P, tc, s, near, memo
+                    { segmentId: Number(t.id), nodeId, atStart, owner: null }, P, tc, s, near, memo, existingSplitIds
                 );
                 if (r.ok) {
                     stats.endpointConnections++;
@@ -6318,6 +6354,7 @@ async function connectToExistingSafely(network, stats, memo) {
                         }
 
                         replaceCreatedSegmentId(entry.value, sid, r.sourceSplits);
+                        registerExistingSplits(t.id, r.targetSplits);
                         stats.intersections++;
                         if (r.restoreFailures?.length) {
                             stats.warnings.push(`Road type restore failed: ${r.restoreFailures.join(' | ')}`);

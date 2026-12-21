@@ -2852,7 +2852,7 @@ out geom qt;`;
       }
       return best ? best.id : null;
     }
-    async function connectEndpointByOvershoot(ep, P, coords, target, near, memo) {
+    async function connectEndpointByOvershoot(ep, P, coords, target, near, memo, allowedNegativeTargetIds = null) {
       const nodes = sdk?.DataModel?.Nodes;
       const segments = wmeSegments();
       if (typeof nodes?.moveNode !== "function") return { ok: false, reason: "Nodes.moveNode() is unavailable." };
@@ -2884,10 +2884,11 @@ out geom qt;`;
         Q[1] + outward * ny * TOPO.OVERSHOOT_M / m.y
       ];
       const targetOwner = findCreatedOwner(target.id);
-      if (Number(target.id) < 0 && !targetOwner) {
+      const isKnownExistingSplit = allowedNegativeTargetIds instanceof Set && allowedNegativeTargetIds.has(Number(target.id));
+      if (Number(target.id) < 0 && !targetOwner && !isKnownExistingSplit) {
         return {
           ok: false,
-          reason: `target segment ${target.id} is an untracked unsaved segment`
+          reason: `target segment ${target.id} at ${fmtPoint(Q)} is an untracked unsaved segment`
         };
       }
       const moveTo = async (pt) => await nodes.moveNode({ id: ep.nodeId, geometry: { type: "Point", coordinates: pt } });
@@ -2974,7 +2975,7 @@ out geom qt;`;
         replaceCreatedSegmentId(ep.owner, ep.segmentId, kept);
       }
       log("T-junction created:", { segment: ep.segmentId, target: target.id, stubId });
-      return { ok: true, warning };
+      return { ok: true, warning, targetSplits: result.targetSplits || [] };
     }
     function getInternalMergeNodeActions() {
       const page = unsafeWindow || window;
@@ -3968,6 +3969,19 @@ out geom qt;`;
       const userInfo = await safeAsyncCall(() => sdk.State.getUserInfo(), null);
       const userRank = userInfo?.rank != null ? Number(userInfo.rank) : NaN;
       const reportedUntracked = /* @__PURE__ */ new Set();
+      const existingSplitIds = /* @__PURE__ */ new Set();
+      const registerExistingSplits = (oldId, newIds) => {
+        existingSplitIds.delete(Number(oldId));
+        for (const raw of newIds || []) {
+          const n = Number(raw);
+          if (Number.isFinite(n)) existingSplitIds.add(n);
+        }
+      };
+      const segmentMidPoint = (s) => {
+        const c = s?.geometry?.coordinates;
+        if (!Array.isArray(c) || !c.length) return null;
+        return asLonLat(c[Math.floor(c.length / 2)]);
+      };
       const existingNow = async () => {
         const createdIds = getCreatedSegmentIdSet();
         const all = await allSegments();
@@ -3976,11 +3990,14 @@ out geom qt;`;
           const sid = Number(s?.id);
           if (!Array.isArray(s?.geometry?.coordinates) || s.geometry.coordinates.length < 2) continue;
           if (createdIds.has(sid)) continue;
-          if (!Number.isFinite(sid) || sid <= 0) {
+          const isExisting = sid > 0 || existingSplitIds.has(sid);
+          if (!Number.isFinite(sid) || !isExisting) {
             if (Number.isFinite(sid) && !reportedUntracked.has(sid)) {
               reportedUntracked.add(sid);
+              const at = segmentMidPoint(s);
+              const place = at ? ` at ${fmtPoint(at)}` : "";
               stats.warnings.push(
-                `Skipped untracked unsaved segment ${sid} while checking existing roads. Inspect it by hand.`
+                `Skipped untracked unsaved segment ${sid}${place} while checking existing roads. Inspect it by hand.`
               );
             }
             continue;
@@ -4044,8 +4061,10 @@ out geom qt;`;
         const line = coords.map(asLonLat).filter(Boolean);
         if (line.length < 2 || line.length !== coords.length || isGradeSeparated(seg)) return;
         if (!await hasSyncedEndNodes(seg)) {
+          const at = segmentMidPoint(seg);
+          const place = at ? ` at ${fmtPoint(at)}` : "";
           stats.warnings.push(
-            `New road ${ep.segmentId} was not joined: one of its end nodes does not list it. Check it by hand.`
+            `New road ${ep.segmentId}${place} was not joined: one of its end nodes does not list it. Check it by hand.`
           );
           return;
         }
@@ -4090,8 +4109,9 @@ out geom qt;`;
             }
           }
           const near = nearestPointOnLine(best.at, tc);
-          const r = near ? await connectEndpointByOvershoot(ep, P, coords, best.t, near, memo) : { ok: false, reason: "no point found on the existing road" };
+          const r = near ? await connectEndpointByOvershoot(ep, P, coords, best.t, near, memo, existingSplitIds) : { ok: false, reason: "no point found on the existing road" };
           if (r.ok) {
+            registerExistingSplits(best.t.id, r.targetSplits);
             stats.endpointConnections++;
             if (r.warning) stats.warnings.push(r.warning);
             return;
@@ -4173,7 +4193,8 @@ out geom qt;`;
             tc,
             s,
             near,
-            memo
+            memo,
+            existingSplitIds
           );
           if (r.ok) {
             stats.endpointConnections++;
@@ -4251,6 +4272,7 @@ out geom qt;`;
                   continue;
                 }
                 replaceCreatedSegmentId(entry.value, sid, r.sourceSplits);
+                registerExistingSplits(t.id, r.targetSplits);
                 stats.intersections++;
                 if (r.restoreFailures?.length) {
                   stats.warnings.push(`Road type restore failed: ${r.restoreFailures.join(" | ")}`);
